@@ -1,0 +1,148 @@
+from ast import literal_eval
+import io
+import numpy as np
+import pandas as pd
+from zipfile import ZipFile
+
+from ..models.sources import football as sources
+from ..models import football as models
+from ..core.worker import Pipeline
+from ..lib.utils import get_competition, get_competitions_teams
+
+
+class InstatTeams(Pipeline):
+
+    def __init__(self):
+        super().__init__()
+
+        self.pipes = {
+            'bulk': {
+                'Setup': ['setup'],
+                'Extract': ['read'],
+                'Transform': ['transform'],
+                'Load': ['insert']
+            },
+            'rebulk': {
+                'Setup': ['setup'],
+                'Extract': ['read'],
+                'Transform': ['transform'],
+                'Load': ['remove', 'upsert']
+            },
+            'remove': {
+                'Setup': ['setup'],
+                'Load': ['remove']
+            }
+        }
+
+        self.source = sources.InstatTeams()
+        self.target = models.InstatTeams()
+
+        self.ckey = None
+        self.comp = None
+        self.cteams = None
+
+    def get_chunks(self):
+        competitions = models.Competitions().get_results(formatted=True)
+
+        chunks = competitions[[
+            'tournament', 'season', 'level', 'group'
+        ]].astype(str).apply(list, axis=1).apply(lambda x: '-'.join(x)).tolist()
+
+        return sorted(chunks)
+
+    def parse_team(self, x):
+        for t, m in self.cteams.set_index('name').instat_alias.items():
+            if x in m:
+                return t
+
+        return np.nan
+
+    def fix_excel(self, xls):
+        buffer = io.BytesIO(xls)
+
+        with ZipFile(buffer, 'a') as fz:
+            content = bytes(
+                fz.read('xl/worksheets/sheet1.xml').decode('utf-8').replace('<v>INF</v>', '<v></v>'),
+                'utf-8'
+            )
+            fz.writestr('xl/worksheets/sheet1.xml', content)
+
+        return buffer.getvalue()
+
+    def read_excel(self, xls):
+        try:
+            df = pd.read_excel(xls, sheet_name='MT')
+        except Exception:
+            xls = self.fix_excel(xls)
+            df = pd.read_excel(xls, sheet_name='MT')
+
+        cols_meta = ['team', 'tactics']
+        cols_values = [col for col in self.source.meta.keys() if col not in cols_meta]
+
+        df.columns = self.source.meta.keys()
+
+        df[cols_meta] = df[cols_meta].astype(str).replace({'-': None})
+        df[cols_values] = df[cols_values].replace(
+            r'-+', '0', regex=True
+        ).replace(
+            r'[^0-9.]', '', regex=True
+        ).replace(
+            r'^\s*$', None, regex=True
+        ).astype(float)
+
+        df['team'] = df.team.apply(self.parse_team)
+
+        df = df[(df.team.notnull()) & (df[cols_values].sum(axis=1) > 0)]
+
+        return df
+
+    def setup_task(self, **kwargs):
+        chunk = kwargs.get('chunk', None)
+        if chunk is None:
+            return self
+
+        self.ckey = chunk.split('-')
+
+        self.comp = get_competition(self.ckey)
+        self.cteams = get_competitions_teams(self.comp['id'])
+
+        return self
+
+    def read_task(self, **kwargs):
+        tournament_id, season_id = literal_eval(self.comp['instat_alias'])
+
+        xls = self.app.instat_api.get_teams_report(tournament_id, season_id)
+
+        self.data = self.read_excel(xls)
+
+        return self
+
+    def transform_task(self, **kwargs):
+        if self.rows == 0:
+            return self
+
+        df = self.data
+
+        df['competition_id'] = self.comp['id']
+        df['team_id'] = df.team.map(self.cteams.set_index('name').team_id)
+
+        df = self.target.set_metrics(df)
+
+        fields = models.InstatModels().get_results(query={'filters': ["model = 'Teams'"]})
+        df = df.groupby(['competition_id', 'team_id']).agg(
+            fields.set_index('name').aggr
+        ).reset_index()
+
+        self.data = df[self.target.columns].sort_values(self.target.key)
+
+        return self
+
+    def remove_task(self, **kwargs):
+        filters = [
+            'competition_id = {}'.format(self.comp['id'])
+        ]
+
+        self.app.logger.debug('Delete...')
+        self.target.dal.query('DELETE FROM {} WHERE {}'.format(self.target.table, ' AND '.join(filters)))
+
+        return self

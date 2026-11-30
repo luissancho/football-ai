@@ -1,0 +1,19 @@
+/files/
+/log/
+/notebooks/**/build/
+
+__pycache__/
+nbproject/
+venv/
+.ipynb_checkpoints/
+.idea/
+.vscode/
+*.code-workspace
+.DS_Store
+.gitignore
+env.*
+*.env
+
+# To prevent storing dev/temporary container data
+*.csv
+/tmp/*
