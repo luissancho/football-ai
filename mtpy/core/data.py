@@ -360,6 +360,9 @@ class SQLAdapter(DBAdapter):
         Default database port.
     quote : str
         Quote character used for wrapping column and table names in SQL queries.
+    quote_escape : str
+        Replacement of a single quote inside a string literal of an INSERT (`\\'` by default; dialects that
+        follow the SQL standard, like PostgreSQL, double it: `''`).
     sessions : bool
         Whether to use sessions for transactions.
     data_types : dict
@@ -383,6 +386,7 @@ class SQLAdapter(DBAdapter):
     driver = None
     default_port = None
     quote = '"'
+    quote_escape = "\\'"
     sessions = True
     data_types = {
         'varchar': 'VARCHAR',
@@ -474,10 +478,22 @@ class SQLAdapter(DBAdapter):
 
         self._client = create_engine(
             '{driver}://{username}:{password}@{host}:{port}/{database}'.format(**db_params),
-            pool_pre_ping=True
+            pool_pre_ping=True,
+            connect_args=self.connect_args()
         )
 
         return self
+
+    def connect_args(self) -> dict:
+        """
+        Arguments passed to the DBAPI driver when opening each connection.
+
+        Returns
+        -------
+        dict
+            ``connect_args`` of ``create_engine``; none by default, adapters override it.
+        """
+        return {}
     
     def _connect_client(self) -> Self:
         """
@@ -995,7 +1011,7 @@ class SQLAdapter(DBAdapter):
         rows = []
         for _, r in data.iterrows():
             row = "', '".join(
-                r.astype(str, errors='ignore').replace(value_map).replace(r"'", "\\'", regex=True).replace(r':', r'\:', regex=True).values
+                r.astype(str, errors='ignore').replace(value_map).replace(r"'", self.quote_escape, regex=True).replace(r':', r'\:', regex=True).values
             )
             rows.append(f"    ('{row}')".replace("'NULL'", 'NULL').replace("'DEFAULT'", 'DEFAULT'))
 
@@ -2691,6 +2707,20 @@ class Model(Core):
 
         return self
     
+    def table_exists(self) -> bool:
+        """
+        Check whether the model table exists in the database, resolving a schema-qualified name
+        (`schema.table`) through the schema listing of the adapter.
+
+        Returns
+        -------
+        bool
+            Whether the table exists.
+        """
+        schema, name = self.get_table_parts()
+
+        return name in self._dal.get_tables(schema)
+
     def get_table_parts(self) -> tuple[str, str]:
         """
         Split table name into schema and name components.

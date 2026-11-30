@@ -1,0 +1,12 @@
+# Visión por computador (mtpy/lib/cv.py y los cuadernos): no lo importa ningún pipeline ni la API,
+# así que queda fuera de la imagen. Instalar con: pip install -r requirements-cv.txt
+# ultralytics y roboflow no estaban instalados al fijarlos: su versión es la que resuelve pip, sin probar.
+-r requirements.txt
+opencv-python==4.13.0.92
+opencv-python-headless==4.13.0.92
+roboflow==1.7.4
+supervision==0.27.0.post1
+torch==2.10.0
+torchvision==0.25.0
+transformers==5.2.0
+ultralytics==8.4.223

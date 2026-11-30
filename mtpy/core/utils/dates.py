@@ -5,8 +5,6 @@ import numpy as np
 import pandas as pd
 from pandas.core.generic import NDFrame
 import re
-from scipy.signal import find_peaks
-import statsmodels.tsa.api as smt
 
 from typing import Any, Literal, Optional
 from typing_extensions import Self
@@ -1020,9 +1018,9 @@ def ts_impute(
     limit_area = None if fill_out else 'inside'
 
     if method == 'ffill':
-        ds = ds.fillna(method='ffill')
+        ds = ds.ffill()
     elif method == 'bfill':
-        ds = ds.fillna(method='bfill')
+        ds = ds.bfill()
     elif method == 'spline':
         ds = ds.interpolate(method='spline', order=2, limit_area=limit_area)
     elif method == 'linear':
@@ -1122,6 +1120,7 @@ def ts_trend(
     Series
         Trend component of the time series data.
     """
+    import statsmodels.tsa.api as smt
     ds = to_pandas(d)
 
     if impute_method is not None:
@@ -1227,6 +1226,7 @@ def ts_peaks(
         Minimum distance between peaks. See `find_peaks` function for more details.
         If provided, must be greater or equal to 1.
     """
+    from scipy.signal import find_peaks
     ds = ts_range(d, dt_min=dt_min, dt_max=dt_max)
 
     peaks, _ = find_peaks(ds, distance=distance)

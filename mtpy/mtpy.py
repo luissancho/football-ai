@@ -2,7 +2,6 @@ from dotenv import load_dotenv
 import numpy as np
 import os
 import re
-import warnings
 
 from .core import dal
 from .core.api import Api, Router
@@ -12,8 +11,6 @@ from .core.services.aws import CloudWatchLogHandler
 from .core.services.pushover import Pushover
 from .core.services.s3 import S3
 from .core.utils.helpers import is_empty, is_number
-
-warnings.filterwarnings('ignore')
 
 
 def run(fspath=None):
@@ -35,6 +32,11 @@ def run(fspath=None):
     fspath = fspath or shpath + '/files'
 
     app.set('fspath', fspath)
+
+    # Input data (needed for execution) lives apart from the runtime files
+    datapath = abspath + '/data'
+
+    app.set('datapath', datapath)
 
     if os.path.exists(shpath + '/.env'):
         load_dotenv(dotenv_path=shpath + '/.env')
@@ -84,6 +86,8 @@ def run(fspath=None):
 
     app.set('fs', fs)
 
+    app.set('data', FileSystem(datapath))
+
     ps = Pushover(config.pushover.to_dict())
 
     app.set('ps', ps)
@@ -93,7 +97,29 @@ def run(fspath=None):
     return app
 
 
-def api():
+def api(routes=None, not_found=None):
+    """
+    Build the HTTP API with its router registered in the booted App.
+
+    The home route ``/`` -> ``index`` is always registered; extra routes are
+    added after it, in the given order, and then the not-found rules.
+
+    Parameters
+    ----------
+    routes : list of tuple, optional
+        Extra routes, each ``(pattern, controller, action)`` or
+        ``(pattern, controller, action, methods)``, passed as is to
+        ``Router.add_route``.
+    not_found : list of tuple, optional
+        Not-found rules, each ``(prefix, controller)``, passed as is to
+        ``Router.add_not_found`` in the given order: an unmatched path goes to the
+        ``not_found`` action of the controller of the first prefix it starts with.
+
+    Returns
+    -------
+    Api or None
+        The ASGI application, or None if no App has been booted.
+    """
     if not App.has_():
         return
 
@@ -101,6 +127,12 @@ def api():
 
     router = Router()
     router.add_route('/', 'index')
+
+    for route in routes or []:
+        router.add_route(*route)
+
+    for pattern, controller in not_found or []:
+        router.add_not_found(pattern, controller)
 
     app.set('router', router)
 

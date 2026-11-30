@@ -12,3 +12,12 @@ venv/
 .DS_Store
 env.*
 *.env
+*.crt
+*.key
+*.pem
+
+# Claude Code personal overrides, scratch of the spec/plan workflow and git worktrees of feature branches
+.claude/settings.local.json
+.claude/worktrees/
+.superpowers/
+.worktrees/
