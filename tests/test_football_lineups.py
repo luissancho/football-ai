@@ -1,4 +1,39 @@
+"""Tests de los modelos de alineaciones, del partido de un equipo y del plan de `players` y `games_players`.
+
+Sin base de datos ni red: las consultas se sustituyen y la web del club son las fichas sintéticas de `wp_samples`.
+"""
+import pandas as pd
+import pytest
+
+from mtpy.core.io import FileSystem
+from mtpy.lib import lineups, reference, wordpress
 from mtpy.models import football as models
+from tests import wp_samples
+
+GAME = {'competition_id': 3, 'day': 12, 'game_id': 99, 'team_id': 1, 'team': 'CD Laredo', 'code': 'CDL',
+        'rival_id': 2, 'rival': 'CD Bezana', 'rival_code': 'BEZ', 'score_team': 2, 'score_rival': 1}
+
+PLAYERS = pd.DataFrame([
+    {'id': 5, 'name': 'Iker López', 'instat_alias': ['Primo'], 'wp_id': 19185},
+    {'id': 6, 'name': 'Mario Sanmillán', 'catapult_alias': ['Sanmi']},
+    {'id': 7, 'name': 'David'},
+], columns=list(models.Players.meta)).astype({'wp_id': 'Int64'})
+
+EMPTY_PAIRS = pd.DataFrame({'wp_id': pd.Series(dtype='int64'), 'player_id': pd.Series(dtype='Int64')})
+
+
+def plan(**overrides) -> dict:
+    """Plan de alineaciones del partido de prueba, con `pairs` y `stored` vacíos salvo los que se pasen."""
+    arguments = {
+        'game': GAME,
+        'web': wordpress.parse_players(wp_samples.GAME_TIMELINE),
+        'teams': wordpress.timeline_teams(wp_samples.GAME_TIMELINE),
+        'players': PLAYERS,
+        'pairs': EMPTY_PAIRS,
+        'stored': pd.DataFrame(),
+    }
+    arguments.update(overrides)
+    return lineups.build_lineup_plan(**arguments)
 
 
 def test_players_keep_the_wordpress_id_as_their_last_column(fresh_app):
@@ -18,3 +53,124 @@ def test_veo_models_copy_the_shape_of_instat_models(fresh_app):
     veo, instat = models.VeoModels(), models.InstatModels()
     assert veo.table == 'football.veo_models'
     assert (veo.columns, veo.key, veo.sort) == (instat.columns, instat.key, instat.sort)
+
+
+def test_parse_game_key_reads_competition_day_and_team():
+    """La clave de partido da la competición, la jornada y el equipo."""
+    assert lineups.parse_game_key('es-2627-5-3-12-cdl') == (['es', 2627, 5, 3], 12, 'cdl')
+    with pytest.raises(lineups.LineupError, match='no tiene la forma'):
+        lineups.parse_game_key('es-2627-5-3-cdl')
+
+
+def test_the_event_is_the_one_whose_two_names_match_exactly():
+    """De los partidos del día se elige el de los dos equipos exactos; el femenino del mismo día no cuenta."""
+    women = wp_samples.timeline(home=('SD Villaescusa Femenino', 'VIL', 3, []), away=('CD Laredo Femenino', 'CDF', 4, []))
+    assert lineups.choose_event({27302: women, 26903: wp_samples.GAME_TIMELINE}, 'CD Laredo', 'CD Bezana') == 26903
+    with pytest.raises(lineups.LineupError, match='No hay un único partido de la web entre CD Laredo y CD Bezana'):
+        lineups.choose_event({27302: women}, 'CD Laredo', 'CD Bezana')
+    with pytest.raises(lineups.LineupError, match='26903'):
+        lineups.choose_event({26903: wp_samples.GAME_TIMELINE, 26904: wp_samples.GAME_TIMELINE}, 'CD Laredo', 'CD Bezana')
+
+
+def test_a_name_match_alone_never_writes_a_laredo_player():
+    """Un jugador del Laredo cuyo nombre coincide con uno de `players` solo recibe una propuesta, no su `wp_id`."""
+    result = plan()
+    assert result['wp_ids'].empty
+    assert '17342,6  # Sanmi = Mario Sanmillán' in result['proposals']
+    assert '21985,7  # David = David' in result['proposals']
+    assert set(result['new_players']['name']) == {'Rumenov', 'Fresno'}      # solo los rivales
+    rows = result['games_players'].set_index(['split', 'num'])
+    assert pd.isna(rows.loc[(1, 6), 'player_id']) and rows.loc[(1, 6), 'player'] == 'Sanmi'
+    assert rows.loc[(1, 9), 'player_id'] == 5 and rows.loc[(1, 9), 'player'] == 'Iker López'   # por wp_id
+
+
+def test_the_pairs_file_writes_the_wordpress_id_or_adds_the_player():
+    """Una fila del fichero con `player_id` escribe el `wp_id`; con `player_id` vacío da de alta al jugador."""
+    pairs = pd.DataFrame({'wp_id': [17342, 26881], 'player_id': pd.array([6, None], dtype='Int64')})
+    result = plan(pairs=pairs)
+    assert result['wp_ids'].values.tolist() == [[6, 17342]]
+    added = result['new_players'].set_index('wp_id')
+    assert added.loc[26881, 'name'] == wp_samples.GAME_TIMELINE_NAMES[26881] and added.loc[26881, 'id'] == 10
+    assert result['new_players'].id.tolist() == [8, 9, 10]                   # Bezana 1, Bezana 10, Laredo 24
+
+
+@pytest.mark.parametrize('pairs, word', [
+    ({'wp_id': [17342], 'player_id': [99]}, 'no existe'),
+    ({'wp_id': [17342], 'player_id': [5]}, 'ya tiene'),
+    ({'wp_id': [17342, 21985], 'player_id': [6, 6]}, 'repetido'),
+    ({'wp_id': [19185], 'player_id': [6]}, '19185'),
+])
+def test_pairs_that_contradict_the_database_stop_the_plan(pairs, word):
+    """Un fichero que apunta a un jugador inexistente, ya emparejado o repetido, o que contradice un `wp_id`, para el plan."""
+    with pytest.raises(lineups.LineupError, match=word):
+        plan(pairs=pd.DataFrame(pairs).astype({'player_id': 'Int64'}))
+
+
+def test_pairs_of_players_who_are_not_in_this_game_are_ignored():
+    """Las filas del fichero de jugadores que no juegan este partido no se usan ni se comprueban."""
+    assert plan(pairs=pd.DataFrame({'wp_id': [1], 'player_id': pd.array([99], dtype='Int64')}))['wp_ids'].empty
+
+
+def test_rows_that_left_the_web_are_deleted_only_for_this_game():
+    """Una fila guardada de ese partido que ya no está en la web sobra; las iguales no cambian y las distintas sí."""
+    first = plan()['games_players']
+    stored = pd.concat([first, first.iloc[[0]].assign(num=77)], ignore_index=True)
+    stored.loc[stored.num == 9, 'minutes'] = 80
+    result = plan(stored=stored)
+    assert result['extra'].values.tolist() == [[0, 77]]
+    assert result['games_players'].num.tolist() == [9]
+    assert result['changes'] == ['CD Laredo dorsal 9: minutes 80 → 93']
+
+
+def test_the_description_lists_proposals_and_warns_about_the_score():
+    """El plan dice qué se emparejó, qué se propone y avisa si el marcador de la web no es el guardado."""
+    result = plan(game=dict(GAME, score_team=3))
+    lines = lineups.describe_lineup_plan(result, 26903, dict(GAME, score_team=3))
+    assert lines[:5] == ['Partido de la web: 26903 (CD Bezana 1-2 CD Laredo)', 'Jugadores ya emparejados: 1',
+                         'Parejas del fichero que se escribirán: 0', 'Jugadores nuevos: 2 (Rumenov, Fresno)',
+                         'Jugadores del CD Laredo sin pareja: 4']
+    assert 'Para players-wp.csv: 17342,6  # Sanmi = Mario Sanmillán' in lines
+    assert lines[-1] == 'Aviso: La web da 2-1 y teams_games 3-1'
+
+
+def test_get_team_game_finds_the_game_with_both_names(football_app, monkeypatch):
+    """El partido de un equipo en una jornada sale con su `id`, sus nombres y los del rival."""
+    from mtpy.lib import utils
+
+    teams = pd.DataFrame({'team_id': [1, 2], 'code': ['CDL', 'BEZ'], 'name': ['CD Laredo', 'CD Bezana']})
+    stored = {'id': 99, 'competition_id': 3, 'team_id': 1, 'day': 12, 'date': pd.Timestamp('2026-11-21'),
+              'loc': 'away', 'team_rival_id': 2, 'result': 'won', 'score_team': 3, 'score_rival': 1}
+    monkeypatch.setattr(utils, 'get_competition', lambda ckey: {'id': 3})
+    monkeypatch.setattr(utils, 'get_competitions_teams', lambda competition_id: teams)
+    monkeypatch.setattr(models.TeamsGames, 'get_row', lambda self, query=None: stored)
+
+    game = utils.get_team_game(['es', 2627, 5, 3], 12, 'cdl')
+    assert (game['game_id'], game['team'], game['code'], game['rival'], game['rival_code']) == \
+        (99, 'CD Laredo', 'CDL', 'CD Bezana', 'BEZ')
+    assert (game['competition_id'], game['day'], game['team_id'], game['rival_id']) == (3, 12, 1, 2)
+    assert (game['score_team'], game['score_rival'], game['result'], game['loc']) == (3, 1, 'won', 'away')
+
+    monkeypatch.setattr(models.TeamsGames, 'get_row', lambda self, query=None: dict(stored, team_rival_id=8))
+    with pytest.raises(ValueError, match='rival'):
+        utils.get_team_game(['es', 2627, 5, 3], 12, 'cdl')
+
+    monkeypatch.setattr(models.TeamsGames, 'get_row', lambda self, query=None: None)
+    with pytest.raises(ValueError, match='No hay partido de CDL en la jornada 12 de es-2627-5-3 en teams_games'):
+        utils.get_team_game(['es', 2627, 5, 3], 12, 'cdl')
+
+
+def test_the_pairs_file_is_read_with_pasted_comments_and_checked(tmp_path):
+    """`players-wp.csv` admite las líneas propuestas pegadas tal cual; un `wp_id` vacío o repetido es un error."""
+    fs = FileSystem(str(tmp_path))
+    assert lineups.read_pairs(fs).empty
+    (tmp_path / 'reference').mkdir()
+    path = tmp_path / lineups.PAIRS_FILE
+    path.write_text('wp_id,player_id\n17342,6  # Sanmi = Mario Sanmillán\n26881,  # Gael: alta\n')
+    pairs = lineups.read_pairs(fs)
+    assert pairs.wp_id.tolist() == [17342, 26881] and str(pairs.player_id.dtype) == 'Int64'
+    assert pairs.player_id.iloc[0] == 6 and pd.isna(pairs.player_id.iloc[1])
+    for content, word in (('wp_id,player_id\n17342,6\n17342,7\n', 'repetido'), ('wp_id,player_id\n,6\n', 'wp_id'),
+                          ('wp_id,player_id\nabc,6\n', 'abc'), ('wp_id\n17342\n', 'player_id')):
+        path.write_text(content)
+        with pytest.raises(reference.ReferenceFileError, match=word):
+            lineups.read_pairs(fs)

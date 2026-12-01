@@ -5,6 +5,7 @@ import matplotlib.colors as mcolors
 from PIL import Image
 
 from ..models import football as models
+from . import reference
 from ..core.utils.helpers import (
     format_number,
     is_array,
@@ -136,6 +137,91 @@ def get_competitions_teams(ckey=None):
     df = df.merge(dg, on='team_id', how='left')
 
     return df
+
+
+def get_team_game(ckey: list, day: int, team: str) -> dict:
+    """
+    Find the game of one team in one round, with the names and codes of both teams.
+
+    The lookups are those of `setup_task` in `VeoGamesActions`, and so are the error messages.
+
+    Parameters
+    ----------
+    ckey : list
+        Competition key, `[tournament, season, level, group]`.
+    day : int
+        Round of the game.
+    team : str
+        Code of the team, in any case.
+
+    Returns
+    -------
+    dict
+        `tournament`, `season`, `level`, `group`, `competition_id`, `day`, `game_id` (the `id` of
+        `teams_games`), `date`, `loc`, `team_id`, `team`, `code`, `rival_id`, `rival`, `rival_code`,
+        `score_team`, `score_rival` and `result`.
+
+    Raises
+    ------
+    ValueError
+        If the competition, the team, the game or the rival is not in the database.
+    """
+    competition = '-'.join(str(part) for part in ckey)
+    code = team.upper()
+
+    comp = get_competition(ckey)
+    if not comp:
+        raise ValueError('No existe la competición {}'.format(competition))
+
+    cteams = get_competitions_teams(comp['id']).set_index('code')
+    if code not in cteams.index:
+        raise ValueError('{} no está entre los equipos de {}'.format(code, competition))
+
+    game = models.TeamsGames().get_row(query={
+        'filters': [
+            'competition_id = {}'.format(comp['id']),
+            'team_id = {}'.format(cteams.loc[code, 'team_id']),
+            'day = {}'.format(day)
+        ]
+    })
+    if not game:
+        raise ValueError('No hay partido de {} en la jornada {} de {} en teams_games'.format(
+            code, int(day), competition
+        ))
+
+    rival_id = reference.missing_value(game.get('team_rival_id'))
+    rivals = cteams[cteams.team_id == rival_id] if rival_id is not None else cteams.iloc[0:0]
+    if rivals.empty:
+        raise ValueError('El rival ({}) de {} en la jornada {} no está entre los equipos de {}'.format(
+            reference.show_value(rival_id), code, int(day), competition
+        ))
+
+    def score(value: object) -> int | None:
+        """Turn a stored score into an integer, None if it is missing."""
+        value = reference.missing_value(value)
+        return None if value is None else int(value)
+
+    tournament, season, level, group = ckey
+    return {
+        'tournament': tournament,
+        'season': int(season),
+        'level': int(level),
+        'group': int(group),
+        'competition_id': int(comp['id']),
+        'day': int(day),
+        'game_id': int(game['id']),
+        'date': reference.missing_value(game.get('date')),
+        'loc': reference.missing_value(game.get('loc')),
+        'team_id': int(cteams.loc[code, 'team_id']),
+        'team': cteams.loc[code, 'name'],
+        'code': code,
+        'rival_id': int(rival_id),
+        'rival': rivals['name'].iloc[0],
+        'rival_code': rivals.index[0],
+        'score_team': score(game.get('score_team')),
+        'score_rival': score(game.get('score_rival')),
+        'result': reference.missing_value(game.get('result'))
+    }
 
 
 def get_games_chunks(game_ids):
