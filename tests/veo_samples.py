@@ -42,3 +42,31 @@ def veo_rows(*rows: dict) -> pd.DataFrame:
         base.update(row)
         data.append(base)
     return pd.DataFrame(data, columns=VEO_HEADERS)
+
+
+def match_rows(*extra: dict) -> pd.DataFrame:
+    """Build a minimal synthetic match and append the ``extra`` rows.
+
+    The match has two periods with a decidable attack direction, a pass with a receiver and a penalty.
+
+    Parameters
+    ----------
+    *extra : dict
+        Rows (overrides keyed by Veo header) appended after the seven base rows.
+
+    Returns
+    -------
+    pd.DataFrame
+        The seven base rows followed by ``extra``.
+    """
+    return veo_rows(
+        {'eventType': 'FootballGoalKick', 'x': 0.02, 'playerJersey': 13, 'periodTimeMs': 1000},
+        {'eventType': 'pass', 'outcome': 1, 'x': 0.6, 'z': 0.25, 'periodTimeMs': 61500, 'attr_receiver_x': 0.4,
+         'attr_receiver_z': 0.5, 'attr_receiver_jersey': 15, 'attr_receiver_timestamp_ms': 1048000},
+        {'eventType': 'possession', 'x': 0.4, 'z': 0.5, 'playerJersey': 15, 'periodTimeMs': 63000},
+        {'eventType': 'FootballGoalKick', 'team': 'Opponent', 'x': 0.98, 'playerJersey': 1, 'periodTimeMs': 90000},
+        {'eventType': 'FootballGoalKick', 'x': 0.98, 'playerJersey': 13, 'periodId': 2, 'periodTimeMs': 5000},
+        {'eventType': 'FootballPenaltyKick', 'x': 0.1, 'z': 0.25, 'playerJersey': 10, 'periodId': 2, 'periodTimeMs': 9000},
+        {'eventType': 'FootballShot', 'x': 0.1, 'z': 0.25, 'playerJersey': 10, 'periodId': 2, 'periodTimeMs': 9050},
+        *extra,
+    )

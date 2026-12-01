@@ -191,3 +191,121 @@ def convert_coords(x: pd.Series, z: pd.Series, forward: pd.Series) -> tuple[pd.S
     cx = (x * length).where(forward, (1 - x) * length)
     cy = (z * width).where(forward, (1 - z) * width)
     return cx.round(2), cy.round(2)
+
+
+def group_events(time_ms: pd.Series, tolerance: int = GROUP_TOLERANCE_MS) -> pd.Series:
+    """Number the rows that happen at the same moment.
+
+    A new group starts with the row that lies more than ``tolerance`` after the first row of the current group.
+
+    Parameters
+    ----------
+    time_ms : pd.Series
+        Times in milliseconds, sorted ascending.
+    tolerance : int, default ``GROUP_TOLERANCE_MS``
+        Maximum distance in milliseconds from the first row of a group.
+
+    Returns
+    -------
+    pd.Series
+        Group number, from 1, with the index of ``time_ms``.
+    """
+    groups = []
+    group = 0
+    start = None
+    for value in time_ms:
+        if start is None or value - start > tolerance:
+            group += 1
+            start = value
+        groups.append(group)
+    return pd.Series(groups, index=time_ms.index, dtype='int64')
+
+
+def build_actions(df: pd.DataFrame, game: dict, teams: dict[int, str]) -> pd.DataFrame:
+    """Translate the rows of a Veo CSV into the frame of ``veo_games_actions``.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Frame returned by ``parse_source`` (read with plain types or already coerced by the source model).
+    game : dict
+        Row of ``teams_games`` with ``competition_id``, ``day``, ``id``, ``team_id`` and ``team_rival_id``.
+    teams : dict[int, str]
+        Team name by ``team_id``.
+
+    Returns
+    -------
+    pd.DataFrame
+        Columns ``ACTION_COLUMNS``, sorted by ``action_id``; integer columns are nullable ``Int64``.
+
+    Raises
+    ------
+    VeoError
+        If the attack direction of a period cannot be decided.
+    """
+    directions = get_attack_directions(df)
+    data = df.reset_index(drop=True)
+    data = data.iloc[pd.Series(data['video_time_ms'].astype('float64')).argsort(kind='stable').to_numpy()]
+    data = data.reset_index(drop=True)
+
+    def number(column: str) -> pd.Series:
+        return pd.to_numeric(data[column], errors='coerce').astype('float64')
+
+    video_time_ms = number('video_time_ms')
+    forward = (data['period_id'].map(directions).astype('int64') * data['team'].map({'Own': 1, 'Opponent': -1})) > 0
+    x, z = number('x'), number('z')
+    cx, cy = convert_coords(x, z, forward)
+    dx, dy = convert_coords(number('receiver_x'), number('receiver_z'), forward)
+
+    split = number('period_id') - 1
+    second = (number('period_time_ms') // 1000 + HALF_SECONDS * split)
+    tsec = video_time_ms / 1000
+    dtsec = number('receiver_time_ms') / 1000
+    team_id = data['team'].map({'Own': game['team_id'], 'Opponent': game['team_rival_id']})
+    action = data['event_type'].map(to_action)
+
+    keeper_rows = action.isin(['save', 'goal_kick']) & data['player_jersey'].notna()
+    keepers = {}
+    for team, rows in data[keeper_rows].groupby(team_id[keeper_rows]):
+        counts = rows['player_jersey'].astype('float64').value_counts()
+        keepers[team] = counts[counts == counts.max()].index.min()
+    keeper = team_id.map(keepers)
+    is_keeper = keeper.notna() & (number('player_jersey') == keeper)
+
+    actions = pd.DataFrame({
+        'competition_id': game['competition_id'],
+        'day': game['day'],
+        'game_id': game['id'],
+        'event_id': group_events(video_time_ms),
+        'action_id': range(1, len(data) + 1),
+        'veo_id': data['veo_id'],
+        'team': team_id.map(teams),
+        'player': None,
+        'split': split,
+        'minute': second // 60,
+        'second': second,
+        'action': action,
+        'outcome': number('outcome'),
+        'team_id': team_id,
+        'position': is_keeper.map({True: 'gk', False: 'fp'}),
+        'num': number('player_jersey'),
+        'x': x,
+        'z': z,
+        'cx': cx,
+        'cy': cy,
+        'dnum': number('receiver_jersey'),
+        'dx': dx,
+        'dy': dy,
+        'dtsec': dtsec,
+        'distance': number('distance'),
+        'degree': number('degree'),
+        'shot_outcome': data['shot_outcome'],
+        'assist': number('assist'),
+        'tsec': tsec,
+        'tsec_start': tsec,
+        'tsec_end': dtsec.fillna(tsec),
+    })
+    for column in ['competition_id', 'day', 'game_id', 'event_id', 'action_id', 'split', 'minute', 'second',
+                   'outcome', 'team_id', 'num', 'dnum', 'assist']:
+        actions[column] = actions[column].astype('Int64')
+    return actions[ACTION_COLUMNS]
