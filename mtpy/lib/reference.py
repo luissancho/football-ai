@@ -323,8 +323,10 @@ def build_plan(sheet: pd.DataFrame, calendar: pd.DataFrame, competitions: pd.Dat
     # Competitions, by tournament, season, level and group.
     competition_ids: dict[tuple, int] = {}
     for record in competitions.to_dict('records'):
-        competition_ids[(record['tournament'], int(record['season']), int(record['level']),
-                         int(record['group']))] = int(record['id'])
+        lookup = [record[field] for field in ('tournament', 'season', 'level', 'group')]
+        if any(missing_value(value) is None for value in lookup):
+            continue
+        competition_ids[(lookup[0], int(lookup[1]), int(lookup[2]), int(lookup[3]))] = int(record['id'])
     next_competition = next_id(competitions)
     new_competitions: list[dict[str, Any]] = []
     for row in sheet.itertuples():
@@ -337,7 +339,8 @@ def build_plan(sheet: pd.DataFrame, calendar: pd.DataFrame, competitions: pd.Dat
             next_competition += 1
 
     # Teams, by exact name; existing ones are never modified.
-    existing_teams = {record['name']: record for record in teams.to_dict('records')}
+    existing_teams = {record['name']: record for record in teams.to_dict('records')
+                      if missing_value(record['name']) is not None}
     team_ids: dict[str, int] = {name: int(record['id']) for name, record in existing_teams.items()}
     next_team = next_id(teams)
     new_teams: list[dict[str, Any]] = []
@@ -359,7 +362,9 @@ def build_plan(sheet: pd.DataFrame, calendar: pd.DataFrame, competitions: pd.Dat
             next_team += 1
 
     # Links between competitions and teams.
-    existing_links = {(int(record['competition_id']), int(record['team_id'])) for record in links.to_dict('records')}
+    existing_links = {(int(record['competition_id']), int(record['team_id'])) for record in links.to_dict('records')
+                      if missing_value(record['competition_id']) is not None
+                      and missing_value(record['team_id']) is not None}
     new_links: list[dict[str, Any]] = []
     for row in sheet.itertuples():
         link = (competition_ids[(row.tournament, int(row.season), int(row.level), int(row.group))],
@@ -373,7 +378,8 @@ def build_plan(sheet: pd.DataFrame, calendar: pd.DataFrame, competitions: pd.Dat
     for row in sheet.itertuples():
         codes.setdefault((row.tournament, int(row.season), int(row.level), int(row.group)), {})[row.code] = row.name
     existing_games = {(int(record['competition_id']), int(record['team_id']), int(record['day'])): record
-                      for record in games.to_dict('records')}
+                      for record in games.to_dict('records')
+                      if all(missing_value(record[field]) is not None for field in ('competition_id', 'team_id', 'day'))}
     next_game = next_id(games)
     plan_games: list[dict[str, Any]] = []
     for row in calendar.itertuples():
@@ -403,6 +409,12 @@ def build_plan(sheet: pd.DataFrame, calendar: pd.DataFrame, competitions: pd.Dat
             new_game['id'] = next_game
             next_game += 1
         else:
+            # A blank calendar cell never clears what is stored: keep the stored value in its place.
+            for field in ('date', 'score_team', 'score_rival', 'result'):
+                if missing_value(new_game[field]) is None:
+                    new_game[field] = missing_value(existing[field])
+                    if new_game[field] is None and field == 'date':
+                        new_game[field] = pd.NaT
             changed = False
             for field in ('date', 'loc', 'team_rival_id', 'score_team', 'score_rival', 'result'):
                 old, new = missing_value(existing[field]), missing_value(new_game[field])

@@ -111,3 +111,39 @@ def test_a_calendar_must_name_teams_of_its_sheet(fresh_app, tmp_path):
     sheet, calendar = read(write_reference(tmp_path, calendar=CALENDAR.replace('BEZ', 'GIM')))
     with pytest.raises(reference.ReferenceFileError, match='GIM'):
         reference.build_plan(sheet, calendar, empty('Competitions'), TEAMS, empty('CompetitionsTeams'), empty('TeamsGames'))
+
+
+def stored_game(**changes):
+    """Partido guardado de CDL contra BEZ en la jornada 12, con fecha y marcador 3-1."""
+    row = {'id': 9, 'competition_id': 8, 'team_id': 40, 'day': 12, 'date': pd.Timestamp('2026-11-21'),
+           'loc': 'away', 'team_rival_id': 252, 'result': 'won', 'score_team': 3, 'score_rival': 1}
+    return pd.DataFrame([{**row, **changes}])
+
+
+STORED_COMPETITION = pd.DataFrame({'id': [8], 'tournament': ['es'], 'season': [2627], 'level': [5], 'group': [3],
+                                   'instat_alias': [None]})
+
+
+def test_a_blank_calendar_cell_never_clears_a_stored_value(fresh_app, tmp_path):
+    """Un calendario con fecha y marcador vacíos no cambia un partido que ya los tiene."""
+    sheet, calendar = read(write_reference(tmp_path, calendar=CALENDAR.replace('2026-11-21', '')))
+    plan = reference.build_plan(sheet, calendar, STORED_COMPETITION, TEAMS, empty('CompetitionsTeams'), stored_game())
+    assert plan['teams_games'].empty
+
+
+def test_a_changed_game_keeps_the_stored_values_the_calendar_leaves_blank(fresh_app, tmp_path):
+    """Un marcador distinto con fecha vacía entra con su id, el resultado nuevo y la fecha guardada."""
+    sheet, calendar = read(write_reference(tmp_path, calendar=CALENDAR.replace('2026-11-21', '').replace('BEZ,,', 'BEZ,0,2')))
+    plan = reference.build_plan(sheet, calendar, STORED_COMPETITION, TEAMS, empty('CompetitionsTeams'), stored_game())
+    game = plan['teams_games'].iloc[0]
+    assert (game.id, game.score_team, game.score_rival, game.result) == (9, 0, 2, 'lost')
+    assert game.date == pd.Timestamp('2026-11-21')
+
+
+def test_an_incomplete_stored_competition_matches_nothing_and_still_counts_for_ids(fresh_app, tmp_path):
+    """Una competición guardada sin nivel no rompe el plan y la nueva se numera después."""
+    sheet, calendar = read(write_reference(tmp_path, calendar=None))
+    broken = pd.DataFrame({'id': [11], 'tournament': ['es'], 'season': [2627], 'level': [None], 'group': [3],
+                           'instat_alias': [None]})
+    plan = reference.build_plan(sheet, calendar, broken, TEAMS, empty('CompetitionsTeams'), empty('TeamsGames'))
+    assert plan['competitions'].id.tolist() == [12]
