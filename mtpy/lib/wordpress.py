@@ -1,5 +1,6 @@
 """Client for the public SportsPress REST API of the club website, and readers of a match sheet."""
-from typing import Any
+import html
+from typing import Any, Optional
 
 import pandas as pd
 import requests
@@ -64,6 +65,28 @@ def find_events(date: pd.Timestamp) -> list[dict]:
                  before=(day + pd.Timedelta(days=1)).strftime('%Y-%m-%dT%H:%M:%S'), per_page=50)
 
 
+def event_title(event: dict) -> Optional[str]:
+    """
+    Give the title of an event of the `events` list as plain text.
+
+    Parameters
+    ----------
+    event : dict
+        One event, as returned by `find_events`; its `title` is `{'rendered': <html text>}` or a text.
+
+    Returns
+    -------
+    Optional[str]
+        The title with its HTML entities decoded, or None if the event has none.
+    """
+    title = event.get('title')
+    if isinstance(title, dict):
+        title = title.get('rendered')
+    title = html.unescape(str(title or '')).strip()
+
+    return title or None
+
+
 def read_timeline(event_id: int) -> dict:
     """
     Read the match sheet of an event.
@@ -93,7 +116,8 @@ def timeline_teams(timeline: dict) -> list[dict]:
     Returns
     -------
     list[dict]
-        One `{'split', 'wp_team_id', 'name', 'code', 'goals'}` per team.
+        One `{'split', 'wp_team_id', 'name', 'code', 'goals'}` per team. `goals` is None when the team's `result`
+        is empty, as it is before the result is published, so that a sheet without a result never reads as 0-0.
     """
     return [
         {
@@ -101,7 +125,7 @@ def timeline_teams(timeline: dict) -> list[dict]:
             'wp_team_id': int(team_id),
             'name': team['name'],
             'code': team['code'],
-            'goals': _to_int(team.get('result')),
+            'goals': _to_int(team.get('result')) if str(team.get('result') or '').strip() else None,
         }
         for split, (team_id, team) in enumerate(timeline['teams'].items())
     ]

@@ -1,4 +1,7 @@
-"""Synthetic match sheets with the shape of the club website's SportsPress API (`event/<id>/timeline`)."""
+"""Synthetic match sheets with the shape of the club website's SportsPress API (`event/<id>/timeline`).
+
+Every player name and Wordpress id here is invented; only the two team names are real (reference data).
+"""
 from typing import Any
 
 
@@ -65,7 +68,7 @@ def _goals_of(entry: dict) -> int:
     return int(text.split()[0]) if text else 0
 
 
-def timeline(home: tuple = ('CD Bezana', 'BEZ', 21781, []), away: tuple = ('CD Laredo', 'CDL', 17007, []),
+def timeline(home: tuple = ('CD Bezana', 'BEZ', 51001, []), away: tuple = ('CD Laredo', 'CDL', 51002, []),
              date: str = '2026-11-21 17:00:00') -> dict:
     """
     Build a match sheet with the shape of `event/<id>/timeline`.
@@ -112,25 +115,25 @@ def timeline(home: tuple = ('CD Bezana', 'BEZ', 21781, []), away: tuple = ('CD L
 
 
 GAME_TIMELINE = timeline(
-    home=('CD Bezana', 'BEZ', 21781, [
-        (20071, player(1, 'Rumenov')),
-        (23665, player(10, 'Fresno', goals="1 (15')")),
+    home=('CD Bezana', 'BEZ', 51001, [
+        (40101, player(1, 'Mendi')),
+        (40110, player(10, 'Quintana', goals="1 (15')")),
     ]),
-    away=('CD Laredo', 'CDL', 17007, [
-        (23823, player(13, 'Arturo')),
-        (19185, player(9, 'Primo', goals="1 (47')")),
-        (17342, player(6, 'Sanmi', minutes=66, goals="1 (48')")),
-        (21985, player(20, 'David', status='sub', minutes=27, sub='17342')),
-        (26881, player(24, 'Gael', status='sub', minutes='')),
+    away=('CD Laredo', 'CDL', 51002, [
+        (40213, player(13, 'Bruno')),
+        (40209, player(9, 'Chispa', goals="1 (47')")),
+        (40206, player(6, 'Rulo', minutes=66, goals="1 (48')")),
+        (40220, player(20, 'Hugo', status='sub', minutes=27, sub='40206')),
+        (40224, player(24, 'Nilo', status='sub', minutes='')),
     ]),
 )
 
 GAME_TIMELINE_NAMES = {
-    20071: 'Rumenov',
-    23665: 'Fresno',
-    23823: 'Arturo',
-    19185: 'Primo',
-    17342: 'Sanmi',
-    21985: 'David',
-    26881: 'Gael',
+    40101: 'Mendi',
+    40110: 'Quintana',
+    40213: 'Bruno',
+    40209: 'Chispa',
+    40206: 'Rulo',
+    40220: 'Hugo',
+    40224: 'Nilo',
 }

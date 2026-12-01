@@ -1,3 +1,5 @@
+import copy
+
 import pandas as pd
 import pytest
 import requests
@@ -12,7 +14,7 @@ def test_players_of_both_teams_come_out_with_their_side_and_numbers():
     assert players.columns.tolist() == wordpress.WP_PLAYER_COLUMNS
     assert players.groupby('split').size().to_dict() == {0: 2, 1: 5}
     sub = players[(players.split == 1) & (players.num == 20)].iloc[0]
-    assert (sub.wp_id, sub.started, sub.played, sub.minutes, sub.team_name) == (21985, 0, 1, 27, 'CD Laredo')
+    assert (sub.wp_id, sub.started, sub.played, sub.minutes, sub.team_name) == (40220, 0, 1, 27, 'CD Laredo')
     bench = players[(players.split == 1) & (players.num == 24)].iloc[0]
     assert (bench.started, bench.played, bench.minutes) == (0, 0, 0)
     assert players[players.goals > 0][['split', 'num', 'goals']].values.tolist() == [[0, 10, 1], [1, 6, 1], [1, 9, 1]]
@@ -22,6 +24,16 @@ def test_teams_come_in_the_order_of_the_web_with_their_goals():
     """El local va primero, con su código y sus goles."""
     teams = wordpress.timeline_teams(wp_samples.GAME_TIMELINE)
     assert [(t['split'], t['name'], t['code'], t['goals']) for t in teams] == [(0, 'CD Bezana', 'BEZ', 1), (1, 'CD Laredo', 'CDL', 2)]
+
+
+def test_a_sheet_without_a_result_has_no_goals_rather_than_zero():
+    """Un equipo cuyo `result` está vacío en la web no tiene goles (None), no un 0-0."""
+    sheet = copy.deepcopy(wp_samples.GAME_TIMELINE)
+    for team in sheet['teams'].values():
+        team['result'] = ''
+    assert [team['goals'] for team in wordpress.timeline_teams(sheet)] == [None, None]
+    sheet['teams'][next(iter(sheet['teams']))]['result'] = '0'
+    assert [team['goals'] for team in wordpress.timeline_teams(sheet)] == [0, None]
 
 
 @pytest.mark.parametrize('text, goals', [('', 0), ("1 (48')", 1), ("2 (12', 80')", 2)])

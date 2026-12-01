@@ -362,6 +362,25 @@ def missing_value(value: Any) -> Optional[Any]:
     return None if value is None or pd.isna(value) else value
 
 
+def optional_int(value: Any) -> Optional[int]:
+    """
+    Turn a stored value into an integer, or None if it is missing.
+
+    Parameters
+    ----------
+    value : Any
+        The value, such as a score or an id read from a table: an integer, a whole float, None, NaN or NA.
+
+    Returns
+    -------
+    Optional[int]
+        The integer, or None for a missing value.
+    """
+    value = missing_value(value)
+
+    return None if value is None else int(value)
+
+
 def next_id(frame: pd.DataFrame) -> int:
     """
     Give the first free identifier of a table.

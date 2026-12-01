@@ -196,11 +196,6 @@ def get_team_game(ckey: list, day: int, team: str) -> dict:
             reference.show_value(rival_id), code, int(day), competition
         ))
 
-    def score(value: object) -> int | None:
-        """Turn a stored score into an integer, None if it is missing."""
-        value = reference.missing_value(value)
-        return None if value is None else int(value)
-
     tournament, season, level, group = ckey
     return {
         'tournament': tournament,
@@ -218,8 +213,8 @@ def get_team_game(ckey: list, day: int, team: str) -> dict:
         'rival_id': int(rival_id),
         'rival': rivals['name'].iloc[0],
         'rival_code': rivals.index[0],
-        'score_team': score(game.get('score_team')),
-        'score_rival': score(game.get('score_rival')),
+        'score_team': reference.optional_int(game.get('score_team')),
+        'score_rival': reference.optional_int(game.get('score_rival')),
         'result': reference.missing_value(game.get('result'))
     }
 
