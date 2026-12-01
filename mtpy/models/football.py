@@ -803,6 +803,121 @@ class InstatGamesPlays(Model):
         super().__init__()
 
 
+class VeoGamesActions(Model):
+
+    table = 'football.veo_games_actions'
+
+    key = ['competition_id', 'day', 'game_id', 'event_id', 'action_id']
+    sort = ['competition_id', 'day', 'game_id', 'event_id', 'action_id']
+
+    # Separate meta field definitions into descriptive sections
+    meta_sections = {
+        'keys': {
+            'competition_id': ['int', 3],
+            'day': ['int', 1],
+            'game_id': ['int', 3],
+            'event_id': ['int', 3],
+            'action_id': ['int', 3]
+        },
+        'info': {
+            'veo_id': 'str',
+            'team': 'str',
+            'player': 'str'
+        },
+        'action': {
+            'split': ['int', 1],
+            'minute': ['int', 2],
+            'second': ['int', 2],
+            'action': 'str',
+            'outcome': ['int', 1],
+            'team_id': ['int', 3],
+            'position': ['str', 3],
+            'num': ['int', 1],
+            'x': 'num',
+            'z': 'num',
+            'cx': 'num',
+            'cy': 'num'
+        },
+        'target': {
+            'dnum': ['int', 1],
+            'dx': 'num',
+            'dy': 'num',
+            'dtsec': 'num',
+            'distance': 'num',
+            'degree': 'num',
+            'shot_outcome': 'str',
+            'assist': ['int', 1]
+        },
+        'clip': {
+            'tsec': 'num',
+            'tsec_start': 'num',
+            'tsec_end': 'num'
+        }
+    }
+
+    def __init__(self):
+        # Merge meta field descriptions into a single dictionary
+        self.meta = {k: v for _, d in self.meta_sections.items() for k, v in d.items()}
+
+        super().__init__()
+
+
+class VeoGamesEvents(Model):
+
+    table = 'football.veo_games_events'
+
+    key = ['competition_id', 'day', 'game_id', 'event_id', 'sub_id']
+    sort = ['competition_id', 'day', 'game_id', 'event_id', 'sub_id']
+
+    # Separate meta field definitions into descriptive sections
+    meta_sections = {
+        'keys': {
+            'competition_id': ['int', 3],
+            'day': ['int', 1],
+            'game_id': ['int', 3],
+            'event_id': ['int', 3],
+            'sub_id': ['int', 1]
+        },
+        'info': {
+            'action_id': ['int', 3],
+            'tuple_id': ['int', 3],
+            'team': 'str',
+            'player': 'str'
+        },
+        'event': {
+            'split': ['int', 1],
+            'minute': ['int', 2],
+            'second': ['int', 2],
+            'action': 'str',
+            'event_type': 'str',
+            'event': 'str',
+            'success': ['int', 1],
+            'outcome': 'str',
+            'team_id': ['int', 3],
+            'position': ['str', 3],
+            'num': ['int', 1],
+            'cx': 'num',
+            'cy': 'num',
+            'dnum': ['int', 1],
+            'dx': 'num',
+            'dy': 'num',
+            'dst': 'num',
+            'dadv': 'num'
+        },
+        'clip': {
+            'tsec': 'num',
+            'tsec_start': 'num',
+            'tsec_end': 'num'
+        }
+    }
+
+    def __init__(self):
+        # Merge meta field descriptions into a single dictionary
+        self.meta = {k: v for _, d in self.meta_sections.items() for k, v in d.items()}
+
+        super().__init__()
+
+
 class InstatPlayersFp(Model):
 
     table = 'football.instat_players_fp'
