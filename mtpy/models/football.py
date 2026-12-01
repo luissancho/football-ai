@@ -67,6 +67,28 @@ class CatapultModels(Model):
     }
 
 
+class VeoModels(Model):
+    """Labels of Veo's event vocabulary, one row per model and position."""
+
+    table = 'football.veo_models'
+
+    key = ['model', 'pos']
+    sort = ['model', 'pos']
+
+    meta = {
+        'model': 'cat',
+        'pos': ['int', 2],
+        'source': 'str',
+        'name': ['str', None, False],
+        'section': 'cat',
+        'aggr': ['cat', 10],
+        'sign': ['cat', 10],
+        'level': ['int', 2],
+        'lang_en': 'str',
+        'lang_es': 'str'
+    }
+
+
 class Competitions(Model):
 
     table = 'football.competitions'
@@ -121,7 +143,8 @@ class Players(Model):
         'weight': ['int', 2],
         'foot': ['cat', 5],
         'link_transfermarkt': 'str',
-        'link_besoccer': 'str'
+        'link_besoccer': 'str',
+        'wp_id': ['int', 4]
     }
 
 
