@@ -1,5 +1,6 @@
 """Load one Veo game for a notebook: the game, its players, its actions and events, and the labels."""
 from dataclasses import dataclass, field
+from typing import Optional
 
 import pandas as pd
 
@@ -215,4 +216,294 @@ def load_game(competition: str, day: int, team: str, lang: str = 'es') -> VeoGam
         events=attach_players(events, players),
         labels=labels,
         warnings=warnings
+    )
+
+
+PITCH_LENGTH = 105
+PITCH_WIDTH = 68
+
+
+def _team_events(events: pd.DataFrame, team_id: int) -> pd.DataFrame:
+    """Rows of `events` of one team."""
+    return events[_as_key(events['team_id']) == team_id]
+
+
+def summary(events: pd.DataFrame, game: dict, labels: dict) -> pd.DataFrame:
+    """
+    Count the events of each team by type and event, with the share of the successful ones.
+
+    Parameters
+    ----------
+    events : pd.DataFrame
+        Veo events of the game, with `event_type`, `event`, `success` and `team_id`.
+    game : dict
+        The game as returned by `get_team_game`; uses `team_id`, `team`, `rival_id` and `rival`.
+    labels : dict
+        `VeoGame.labels`.
+
+    Returns
+    -------
+    pd.DataFrame
+        Indexed by `event_type` and `event` (labels), with a column per team (the count, the team of `game` first)
+        and `<team> %`, the percentage of events with `success` = 1 among those whose `success` is known (empty
+        when none is).
+    """
+    teams = [(game['team_id'], game['team']), (game['rival_id'], game['rival'])]
+    keys = events[['event_type', 'event']].drop_duplicates()
+    keys = keys.sort_values(['event_type', 'event']).set_index(['event_type', 'event'])
+
+    columns = {}
+    for team_id, name in teams:
+        rows = _team_events(events, team_id)
+        grouped = rows.groupby(['event_type', 'event'])
+        columns[name] = grouped.size().reindex(keys.index, fill_value=0)
+        known = rows[rows['success'].notna()]
+        known_count = known.groupby(['event_type', 'event']).size().reindex(keys.index, fill_value=0)
+        won = known[known['success'] == 1].groupby(['event_type', 'event']).size().reindex(keys.index, fill_value=0)
+        columns['{} %'.format(name)] = (100 * won / known_count.where(known_count > 0)).round(1)
+
+    out = pd.DataFrame(columns, index=keys.index)
+    out.index = pd.MultiIndex.from_arrays(
+        [
+            [label(labels, 'EventTypes', value) for value in out.index.get_level_values('event_type')],
+            [label(labels, 'Events', value) for value in out.index.get_level_values('event')]
+        ],
+        names=['event_type', 'event']
+    )
+    return out
+
+
+def mean_positions(events: pd.DataFrame, team_id: int, split: Optional[int] = None) -> pd.DataFrame:
+    """
+    Mean position of each outfield player of a team, by shirt number.
+
+    Parameters
+    ----------
+    events : pd.DataFrame
+        Veo events with the players attached.
+    team_id : int
+        Team to take.
+    split : int, optional
+        Half to take; all of the game when omitted.
+
+    Returns
+    -------
+    pd.DataFrame
+        Indexed by `num`, with `cx`, `cy` (mean), `events` (count), `player` and `started` (first known). Goalkeepers
+        (`position` = `gk`) and rows without number or position are left out.
+    """
+    rows = _team_events(events, team_id)
+    if split is not None:
+        rows = rows[rows['split'] == split]
+    rows = rows[(rows['position'] != 'gk') & rows['num'].notna() & rows['cx'].notna() & rows['cy'].notna()]
+    out = rows.groupby('num').agg(
+        cx=('cx', 'mean'), cy=('cy', 'mean'), events=('cx', 'size'), player=('player', 'first'),
+        started=('started', 'first')
+    )
+    out.index = out.index.astype('int64')
+    return out
+
+
+def _team_passes(events: pd.DataFrame, team_id: int) -> pd.DataFrame:
+    """Passes of one team whose `success` is 1 or 0."""
+    rows = _team_events(events, team_id)
+    return rows[(rows['event_type'] == 'pass') & rows['success'].isin([0, 1])]
+
+
+def passes(events: pd.DataFrame, team_id: int) -> dict[str, pd.DataFrame]:
+    """
+    Origins and destinations of the passes of a team, completed and failed.
+
+    Parameters
+    ----------
+    events : pd.DataFrame
+        Veo events.
+    team_id : int
+        Team to take.
+
+    Returns
+    -------
+    dict[str, pd.DataFrame]
+        `completed` (origin of the completed passes), `received` (their destination), `failed` (origin of the failed
+        ones) and `destinations` (their destination), each with `cx` and `cy`. Passes without a destination are left
+        out of `received` and `destinations`.
+    """
+    rows = _team_passes(events, team_id)
+    done = rows[rows['success'] == 1]
+    lost = rows[rows['success'] == 0]
+
+    def destination(frame: pd.DataFrame) -> pd.DataFrame:
+        """Destination of the passes, named like an origin."""
+        out = frame[['dx', 'dy']].dropna().rename(columns={'dx': 'cx', 'dy': 'cy'})
+        return out
+
+    return {
+        'completed': done[['cx', 'cy']],
+        'received': destination(done),
+        'failed': lost[['cx', 'cy']],
+        'destinations': destination(lost)
+    }
+
+
+def pass_network(events: pd.DataFrame, team_id: int, min_count: int = 1) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    Players and passing pairs of a team, for a pass network.
+
+    Parameters
+    ----------
+    events : pd.DataFrame
+        Veo events with the players attached.
+    team_id : int
+        Team to take.
+    min_count : int
+        Fewest passes a pair needs to be an edge.
+
+    Returns
+    -------
+    tuple[pd.DataFrame, pd.DataFrame]
+        Nodes, indexed by `num`, with `cx`, `cy` (mean of all the events of the player), `passes` (completed passes
+        given or received, whatever `min_count`) and `started`; and edges, with `num` (passer), `dnum` (receiver) and `count`, of the
+        completed passes that have a receiver and whose `count` is at least `min_count`.
+    """
+    rows = _team_events(events, team_id)
+    done = _team_passes(events, team_id)
+    done = done[(done['success'] == 1) & done['num'].notna() & done['dnum'].notna()]
+
+    edges = done.assign(num=_as_key(done['num']), dnum=_as_key(done['dnum']))
+    pairs = edges.groupby(['num', 'dnum']).size().rename('count').reset_index()
+    edges = pairs[pairs['count'] >= min_count].astype('int64').reset_index(drop=True)
+
+    located = rows[rows['num'].notna() & rows['cx'].notna() & rows['cy'].notna()]
+    nodes = located.groupby('num').agg(cx=('cx', 'mean'), cy=('cy', 'mean'), started=('started', 'first'))
+    nodes.index = nodes.index.astype('int64')
+    given = pairs.groupby('num')['count'].sum()
+    received = pairs.groupby('dnum')['count'].sum()
+    nodes['passes'] = given.add(received, fill_value=0).reindex(nodes.index, fill_value=0).astype('int64')
+    return nodes[['cx', 'cy', 'passes', 'started']], edges
+
+
+def losses(events: pd.DataFrame, team_id: int) -> pd.DataFrame:
+    """
+    Events of a team whose outcome is a loss of the ball.
+
+    Parameters
+    ----------
+    events : pd.DataFrame
+        Veo events.
+    team_id : int
+        Team to take.
+
+    Returns
+    -------
+    pd.DataFrame
+        The rows with `outcome` = `loss`.
+    """
+    rows = _team_events(events, team_id)
+    return rows[rows['outcome'] == 'loss']
+
+
+def recoveries(events: pd.DataFrame, team_id: int) -> pd.DataFrame:
+    """
+    Events of a team whose outcome is a recovery of the ball.
+
+    Parameters
+    ----------
+    events : pd.DataFrame
+        Veo events.
+    team_id : int
+        Team to take.
+
+    Returns
+    -------
+    pd.DataFrame
+        The rows with `outcome` = `recovery`.
+    """
+    rows = _team_events(events, team_id)
+    return rows[rows['outcome'] == 'recovery']
+
+
+def shots(events: pd.DataFrame, team_id: int) -> pd.DataFrame:
+    """
+    Shots of a team, whatever their outcome.
+
+    Parameters
+    ----------
+    events : pd.DataFrame
+        Veo events.
+    team_id : int
+        Team to take.
+
+    Returns
+    -------
+    pd.DataFrame
+        The rows with `event_type` = `shot`.
+    """
+    rows = _team_events(events, team_id)
+    return rows[rows['event_type'] == 'shot']
+
+
+def flip(frame: pd.DataFrame) -> pd.DataFrame:
+    """
+    Turn the coordinates half a turn, to draw the rival on the same pitch.
+
+    Parameters
+    ----------
+    frame : pd.DataFrame
+        Rows with `cx`, `cy` and, optionally, `dx` and `dy`.
+
+    Returns
+    -------
+    pd.DataFrame
+        A copy with `cx` and `dx` as 105 minus themselves and `cy` and `dy` as 68 minus themselves.
+    """
+    out = frame.copy()
+    for column, size in [('cx', PITCH_LENGTH), ('dx', PITCH_LENGTH), ('cy', PITCH_WIDTH), ('dy', PITCH_WIDTH)]:
+        if column in out:
+            out[column] = size - out[column]
+    return out
+
+
+def clip(events: pd.DataFrame, tsec: float, before: float = 5, after: float = 5) -> pd.DataFrame:
+    """
+    Events around a moment of the game.
+
+    Parameters
+    ----------
+    events : pd.DataFrame
+        Veo events, with `tsec`.
+    tsec : float
+        Moment, in seconds of the video.
+    before : float
+        Seconds before `tsec` to include.
+    after : float
+        Seconds after `tsec` to include.
+
+    Returns
+    -------
+    pd.DataFrame
+        The rows with `tsec` in `[tsec - before, tsec + after]`, both ends included.
+    """
+    return events[(events['tsec'] >= tsec - before) & (events['tsec'] <= tsec + after)]
+
+
+def video_path(game: dict) -> str:
+    """
+    Path, relative to `files/`, where the video of a game is expected.
+
+    It is the name of the game's events file (`VeoGamesActions.path`) with `veo-video-` and `.mp4`.
+
+    Parameters
+    ----------
+    game : dict
+        The game as returned by `get_team_game`.
+
+    Returns
+    -------
+    str
+        `veo/<tournament>-<season>/<CODE>/veo-video-<tournament>-<season>-<level>-<group>-<dd>-<code>-<h|a>-<rival>.mp4`
+    """
+    code = game['code'].lower()
+    return 'veo/{}-{}/{}/veo-video-{}-{}-{}-{}-{:02d}-{}-{}-{}.mp4'.format(
+        game['tournament'], game['season'], code.upper(), game['tournament'], game['season'], game['level'],
+        game['group'], int(game['day']), code, game['loc'][0], game['rival_code'].lower()
     )
