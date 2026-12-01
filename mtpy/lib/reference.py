@@ -246,13 +246,17 @@ def read_veo_models(fs: FileSystem) -> Optional[pd.DataFrame]:
     Raises
     ------
     ReferenceFileError
-        If a column is missing, a ``pos`` is not an integer, a ``name`` is empty or a ``model`` and ``pos``
-        pair is repeated; the message names the row (the line of the file).
+        If the file is empty, a column is missing, a ``pos`` is not an integer, a ``name`` is empty or a
+        ``model`` and ``pos`` pair is repeated; the message names the file and, for a row, its line.
     """
     if not fs.exists(VEO_MODELS_FILE):
         return None
 
-    frame = pd.read_csv(fs.get_path(VEO_MODELS_FILE), dtype=str, keep_default_na=False, encoding='utf-8-sig')
+    try:
+        frame = pd.read_csv(fs.get_path(VEO_MODELS_FILE), dtype=str, keep_default_na=False, encoding='utf-8-sig')
+    except pd.errors.EmptyDataError as error:
+        raise ReferenceFileError(f'{VEO_MODELS_FILE} está vacío: debe tener al menos la cabecera '
+                                 f'{",".join(VEO_MODELS_COLUMNS)}') from error
     missing = [column for column in VEO_MODELS_COLUMNS if column not in frame.columns]
     if missing:
         raise ReferenceFileError(f'A {VEO_MODELS_FILE} le falta la columna {", ".join(missing)}')
@@ -306,7 +310,20 @@ def plan_veo_models(rows: pd.DataFrame, stored: pd.DataFrame) -> pd.DataFrame:
         The rows of ``rows`` (in their order) that are new or have any column different.
     """
     def normalise(value: Any) -> Any:
-        """Make a cell comparable: missing as None, whole numbers as int."""
+        """
+        Make a cell comparable between the file and the table.
+
+        Parameters
+        ----------
+        value : Any
+            A cell of the file or of the stored table.
+
+        Returns
+        -------
+        Any
+            None for a missing value, an ``int`` for a whole number (so that ``1`` and ``1.0`` are equal), and the
+            value itself otherwise.
+        """
         value = missing_value(value)
         if isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(value, bool) \
                 and float(value).is_integer():

@@ -39,9 +39,10 @@ class Reference(Job):
         Upsert a frame into the table of ``model`` with one statement, never through the stage area.
 
         The frame is formatted as ``Pipeline.run`` formats a target and handed to ``model.upsert`` as data, which
-        sends ``INSERT INTO <table> ("<columns>") VALUES … ON CONFLICT ("id") DO UPDATE SET …`` whether the
-        adapter has a stage area or not: no ``COPY``, no clone of the table and no ``DELETE``. The table needs a
-        unique index on ``id``.
+        sends ``INSERT INTO <table> ("<columns>") VALUES … ON CONFLICT (<key>) DO UPDATE SET …`` on the model's
+        key (``id`` for the season tables, ``model`` and ``pos`` for ``veo_models``) whether the adapter has a
+        stage area or not: no ``COPY``, no clone of the table and no ``DELETE``. The table needs a unique index on
+        that key.
 
         Parameters
         ----------
@@ -57,6 +58,10 @@ class Reference(Job):
     def run(self, key: str = None, apply: bool = False, **kwargs) -> None:
         """
         Show the plan of reference rows missing for a season and, with ``apply``, write it.
+
+        Whatever the ``key``, the labels of Veo's vocabulary in ``data/reference/veo-models.csv`` are read too, when
+        that file exists: the plan adds the number of new or changed labels, and ``apply`` writes them to
+        ``veo_models`` after the season, never deleting a stored label.
 
         With ``apply`` the sequences of ``competitions``, ``teams`` and ``teams_games`` are reset after writing,
         and also when there is nothing to write, so that a run that failed before resetting them is mended by the

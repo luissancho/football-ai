@@ -327,6 +327,31 @@ def test_veo_models_file_names_the_whole_vocabulary(fresh_app):
     assert rows.loc[rows['name'].isin(['foul', 'penalty', 'loss', 'out', 'wide']), 'sign'].eq('neg').all()
 
 
+def test_veo_models_labels_follow_the_review_of_the_draft(fresh_app):
+    """Las etiquetas revisadas distinguen fuera de balón fuera, balón suelto de recuperación, y nombran penaltis y faltas."""
+    rows = reference.read_veo_models(FileSystem(os.path.join(ROOT, 'data'))).set_index(['model', 'name'])
+
+    def labels(model: str, name: str) -> tuple:
+        """Las dos etiquetas (español, inglés) de un nombre de un modelo."""
+        return tuple(rows.loc[(model, name), ['lang_es', 'lang_en']])
+
+    assert labels('Outcomes', 'wide') == ('Fuera', 'Off target')
+    assert labels('Outcomes', 'out') == labels('Actions', 'out_of_play') == ('Balón fuera', 'Out of play')
+    assert labels('EventTypes', 'pickup') == labels('Events', 'pickup') == ('Balón suelto ganado', 'Loose ball won')
+    assert labels('Outcomes', 'recovery') == ('Recuperación', 'Recovery')
+    assert labels('Outcomes', 'penalty') == ('Penalti cometido', 'Penalty conceded')
+    assert labels('Events', 'free_kick_shot') == ('Tiro de falta', 'Free-kick shot')
+    assert labels('Actions', 'free_kick') == ('Tiro libre', 'Free kick')
+
+
+def test_an_empty_veo_models_file_is_an_error_that_names_it(fresh_app, tmp_path):
+    """Un `veo-models.csv` de 0 bytes es un error del fichero que lo nombra, no un `EmptyDataError` de pandas."""
+    (tmp_path / 'reference').mkdir()
+    (tmp_path / 'reference' / 'veo-models.csv').write_bytes(b'')
+    with pytest.raises(reference.ReferenceFileError, match='reference/veo-models.csv está vacío'):
+        reference.read_veo_models(FileSystem(str(tmp_path)))
+
+
 def test_a_missing_veo_models_file_reads_as_none(fresh_app, tmp_path):
     """Sin `veo-models.csv` la lectura da `None` y no es un error."""
     assert reference.read_veo_models(FileSystem(str(tmp_path))) is None
