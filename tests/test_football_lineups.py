@@ -106,6 +106,21 @@ def test_pairs_that_contradict_the_database_stop_the_plan(pairs, word):
         plan(pairs=pd.DataFrame(pairs).astype({'player_id': 'Int64'}))
 
 
+@pytest.mark.parametrize('player_id', [6, None])
+def test_a_pair_already_applied_writes_nothing_on_the_next_run(player_id):
+    """Con la pareja o el alta del fichero ya escritas, repetir el plan con el mismo fichero no escribe nada."""
+    pairs = pd.DataFrame({'wp_id': [17342, 26881], 'player_id': pd.array([player_id, None], dtype='Int64')})
+    first = plan(pairs=pairs)
+    players = PLAYERS.copy()
+    for row in first['wp_ids'].itertuples():
+        players.loc[players.id == row.id, 'wp_id'] = row.wp_id
+    players = pd.DataFrame(players.to_dict('records') + first['new_players'].to_dict('records'),
+                           columns=list(models.Players.meta)).astype({'wp_id': 'Int64'})
+    again = plan(pairs=pairs, players=players, stored=first['games_players'])
+    assert again['wp_ids'].empty and again['new_players'].empty
+    assert again['games_players'].empty and again['extra'].empty and again['changes'] == []
+
+
 def test_pairs_of_players_who_are_not_in_this_game_are_ignored():
     """Las filas del fichero de jugadores que no juegan este partido no se usan ni se comprueban."""
     assert plan(pairs=pd.DataFrame({'wp_id': [1], 'player_id': pd.array([99], dtype='Int64')}))['wp_ids'].empty

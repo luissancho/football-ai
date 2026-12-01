@@ -230,6 +230,9 @@ def _check_pairs(used: dict[int, Optional[int]], players: dict[int, dict], owner
     """
     Stop the plan if a row of the pairs file used in this game contradicts `players`.
 
+    A row that adds a player (empty `player_id`) is never checked: once applied, its `wp_id` belongs to the new
+    player and pairs him before the file is looked at, so the row stays in the file without effect.
+
     Parameters
     ----------
     used : dict[int, Optional[int]]
@@ -244,8 +247,6 @@ def _check_pairs(used: dict[int, Optional[int]], players: dict[int, dict], owner
     for wp_id, player_id in used.items():
         owner = owners.get(wp_id)
         if player_id is None:
-            if owner is not None:
-                errors.append(f'El wp_id {wp_id} es del jugador {owner} en players y {PAIRS_FILE} pide darlo de alta')
             continue
         if player_id not in players:
             errors.append(f'El jugador {player_id} del wp_id {wp_id} en {PAIRS_FILE} no existe en players')
