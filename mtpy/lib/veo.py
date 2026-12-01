@@ -680,13 +680,43 @@ def _rivals(rows: pd.DataFrame, team_id: float) -> pd.Series:
     return rows['team_id'].notna() & (rows['team_id'] != team_id)
 
 
-def _shot_ending(rows: pd.DataFrame, shot: tuple) -> tuple[float, str | None, float]:
+def _scoring_shots(rows: pd.DataFrame) -> tuple[set[int], list[int]]:
+    """Match each ``goal`` row with the shot that scored it.
+
+    The shots of a goal are those of its team and ``split`` that lie ``GOAL_WINDOW_S`` or less before it. The last
+    of them (by ``action_id``) is the goal; with none, the goal has no shot.
+
+    Parameters
+    ----------
+    rows : pd.DataFrame
+        Actions of the game as builders receive them (see ``_prepare_rows``).
+
+    Returns
+    -------
+    tuple[set[int], list[int]]
+        ``action_id`` of the shots that are a goal, and ``action_id`` of the ``goal`` rows without a shot.
+    """
+    shots = rows[rows['action'] == 'shot']
+    scoring, alone = set(), []
+    for goal in rows[rows['action'] == 'goal'].itertuples(index=False):
+        delay = goal.tsec - shots['tsec']
+        before = shots[(shots['team_id'] == goal.team_id) & (shots['split'] == goal.split)
+                       & (delay >= -TIME_EPSILON_S) & (delay <= GOAL_WINDOW_S + TIME_EPSILON_S)]
+        if before.empty:
+            alone.append(int(goal.action_id))
+        else:
+            scoring.add(int(before['action_id'].iloc[-1]))
+    return scoring, alone
+
+
+def _shot_ending(rows: pd.DataFrame, shot: tuple, scored: bool) -> tuple[float, str | None, float]:
     """Tell how a shot ended, only from what Veo tags.
 
-    In order of preference: ``goal`` if the shot has ``shot_outcome`` ``goal``; ``saved`` if a rival ``save`` lies
-    between the shot and ``SAVE_WINDOW_S`` after it (``dnum`` is the keeper, the first such save); ``wide`` if the
-    first later row of the same ``split`` that is not a ``save`` is ``out_of_play`` and the first restart after
-    that ``out_of_play`` is a rival ``goal_kick``; otherwise it cannot be known.
+    In order of preference: ``goal`` if the shot has ``shot_outcome`` ``goal`` or ``scored`` is true; ``saved`` if a
+    rival ``save`` lies between the shot and ``SAVE_WINDOW_S`` after it (``dnum`` is the keeper, the first such
+    save); ``wide`` if the first row of the same ``split`` in a later ``event_id`` that is not a ``save`` is
+    ``out_of_play`` and the first restart after that ``out_of_play`` is a rival ``goal_kick`` (rows of the shot's
+    own ``event_id``, such as its restart, are skipped); otherwise it cannot be known.
 
     Parameters
     ----------
@@ -694,6 +724,8 @@ def _shot_ending(rows: pd.DataFrame, shot: tuple) -> tuple[float, str | None, fl
         Actions of the game as builders receive them (see ``_prepare_rows``).
     shot : tuple
         The ``shot`` row (a named tuple from ``itertuples``).
+    scored : bool
+        Whether the shot is the last one of its team before a ``goal`` row (see ``_scoring_shots``).
 
     Returns
     -------
@@ -701,14 +733,15 @@ def _shot_ending(rows: pd.DataFrame, shot: tuple) -> tuple[float, str | None, fl
         ``success`` (1, 0 or ``NaN``), ``outcome`` (``'goal'``, ``'saved'``, ``'wide'`` or ``None``) and ``dnum``
         (the keeper's ``num`` on a save, else ``NaN``).
     """
-    if shot.shot_outcome == 'goal':
+    if scored or shot.shot_outcome == 'goal':
         return 1, 'goal', math.nan
     delay = rows['tsec'] - shot.tsec
     saves = rows[(rows['action'] == 'save') & _rivals(rows, shot.team_id) & (delay >= -TIME_EPSILON_S)
                  & (delay <= SAVE_WINDOW_S + TIME_EPSILON_S)]
     if not saves.empty:
         return 1, 'saved', saves.sort_values('tsec', kind='stable')['num'].iloc[0]
-    later = rows[(rows['split'] == shot.split) & (rows['action_id'] > shot.action_id)]
+    later = rows[(rows['split'] == shot.split) & (rows['action_id'] > shot.action_id)
+                 & (rows['event_id'] != shot.event_id)]
     played = later[later['action'] != 'save']
     if not played.empty and played['action'].iloc[0] == 'out_of_play':
         out_id = played['action_id'].iloc[0]
@@ -723,11 +756,12 @@ def _shots(rows: pd.DataFrame) -> pd.DataFrame:
 
     A ``shot`` row is ``shot`` / ``shot``, or ``free_kick_shot`` or ``penalty_shot`` when ``_restarts`` gives it a
     ``free_kick`` or a ``penalty_kick`` (``SHOT_EVENTS``). Its destination is the centre of the goal
-    (``GOAL_CENTRE``) and ``success``, ``outcome`` and ``dnum`` come from ``_shot_ending``. A ``goal`` row without a
-    ``shot`` of its team in the ``GOAL_WINDOW_S`` before it is a ``shot`` / ``shot`` event with ``success`` 1 and
-    outcome ``goal``, so that no goal is lost; it has no destination, and since Veo gives such rows no
-    coordinates, ``_finish`` leaves ``dx``, ``dy``, ``dst`` and ``dadv`` empty. The other ``goal`` rows give
-    nothing.
+    (``GOAL_CENTRE``) and ``success``, ``outcome`` and ``dnum`` come from ``_shot_ending``; the last shot of a team
+    before one of its ``goal`` rows is the goal even without ``shot_outcome`` (``_scoring_shots``). A ``goal`` row
+    without a ``shot`` of its team and ``split`` in the ``GOAL_WINDOW_S`` before it is a ``shot`` / ``shot`` event
+    with ``success`` 1 and outcome ``goal``, so that no goal is lost; it has no destination, and since Veo gives
+    such rows no coordinates, ``_finish`` leaves ``dx``, ``dy``, ``dst`` and ``dadv`` empty. The other ``goal``
+    rows give nothing.
 
     Parameters
     ----------
@@ -740,24 +774,20 @@ def _shots(rows: pd.DataFrame) -> pd.DataFrame:
         Columns ``BUILDER_COLUMNS``, with ``tuple_id`` equal to ``action_id``.
     """
     restarts = _restarts(rows)
-    shots = rows[rows['action'] == 'shot']
+    scoring, alone = _scoring_shots(rows)
     records = []
-    for shot in shots.itertuples(index=False):
-        success, outcome, dnum = _shot_ending(rows, shot)
+    for shot in rows[rows['action'] == 'shot'].itertuples(index=False):
+        success, outcome, dnum = _shot_ending(rows, shot, int(shot.action_id) in scoring)
         records.append({
             'action_id': shot.action_id, 'tuple_id': shot.action_id, 'event_type': 'shot',
             'event': SHOT_EVENTS.get(restarts.get(shot.action_id), 'shot'), 'success': success,
             'outcome': outcome, 'dnum': dnum, 'dx': GOAL_CENTRE[0], 'dy': GOAL_CENTRE[1],
         })
-    for goal in rows[rows['action'] == 'goal'].itertuples(index=False):
-        delay = goal.tsec - shots['tsec']
-        before = shots[(shots['team_id'] == goal.team_id) & (delay >= -TIME_EPSILON_S)
-                       & (delay <= GOAL_WINDOW_S + TIME_EPSILON_S)]
-        if before.empty:
-            records.append({
-                'action_id': goal.action_id, 'tuple_id': goal.action_id, 'event_type': 'shot', 'event': 'shot',
-                'success': 1, 'outcome': 'goal', 'dnum': math.nan, 'dx': math.nan, 'dy': math.nan,
-            })
+    for action_id in alone:
+        records.append({
+            'action_id': action_id, 'tuple_id': action_id, 'event_type': 'shot', 'event': 'shot',
+            'success': 1, 'outcome': 'goal', 'dnum': math.nan, 'dx': math.nan, 'dy': math.nan,
+        })
     return pd.DataFrame(records, columns=BUILDER_COLUMNS)
 
 

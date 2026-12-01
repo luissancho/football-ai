@@ -332,3 +332,32 @@ def test_only_the_last_foul_before_a_penalty_kick_is_the_penalty():
     assert fouls.outcome.to_dict() == {1: 'foul', 4: 'penalty', 7: 'foul'} and set(fouls.success) == {0}
     assert fouls.dnum.loc[4] == 9 and pd.isna(fouls.dnum.loc[1])
     assert not (events.action == 'foul_target').any()
+
+
+def test_a_shot_with_its_restart_tagged_after_it_can_still_go_wide():
+    """El saque marcado en el mismo instante que el tiro, aunque venga detrás, no impide que el tiro salga fuera."""
+    events = veo.build_events(make_actions(
+        {'action': 'shot', 'tsec': 10, 'cx': 90, 'cy': 30}, {'action': 'free_kick', 'tsec': 10.05},
+        {'action': 'out_of_play', 'tsec': 11, 'cx': None, 'cy': None}, {'action': 'goal_kick', 'tsec': 30, **RIVAL_KEEPER},
+    ))
+    shot = event(events, 1)
+    assert (shot.event, shot.success, shot.outcome) == ('free_kick_shot', 0, 'wide')
+
+
+def test_a_shot_followed_by_a_goal_of_its_team_is_the_goal():
+    """Un tiro sin desenlace seguido en tres segundos de un gol de su equipo es el gol, y no sale otro evento."""
+    events = veo.build_events(make_actions(
+        {'action': 'shot', 'tsec': 10}, {'action': 'goal', 'tsec': 12, 'num': None, 'cx': None, 'cy': None},
+    ))
+    shot = event(events, 1)
+    assert (shot.success, shot.outcome) == (1, 'goal') and (events.event_type == 'shot').sum() == 1
+
+
+def test_only_the_last_shot_before_a_goal_is_the_goal():
+    """Con un rechace, solo el último tiro del equipo antes del gol es el gol."""
+    events = veo.build_events(make_actions(
+        {'action': 'shot', 'tsec': 10}, {'action': 'shot', 'tsec': 11},
+        {'action': 'goal', 'tsec': 12, 'num': None, 'cx': None, 'cy': None},
+    ))
+    assert pd.isna(event(events, 1).outcome) and (event(events, 2).success, event(events, 2).outcome) == (1, 'goal')
+    assert (events.event_type == 'shot').sum() == 2
