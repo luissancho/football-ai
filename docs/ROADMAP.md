@@ -1,6 +1,6 @@
 # Hoja de ruta de `football-ai`
 
-Anotado el 2026-12-01. Son los planes de Luis a corto y medio plazo, tal como los describió ese día. **No son diseños ni están en marcha**: cada proyecto se planificará e implementará en su propia conversación, poco a poco, y empezará por un diseño en `docs/superpowers/specs/AAAA-MM-DD-<tema>-design.md` que Luis aprueba antes de construir.
+Anotado el 2026-12-01. Son los planes de Luis a corto y medio plazo, tal como los describió ese día. **No son diseños ni están en marcha**: cada proyecto se planificará e implementará en su propia conversación, poco a poco, y empezará por un diseño en `docs/superpowers/specs/AAAA-MM-DD-<tema>-design.md` que Luis aprueba antes de construir. El proyecto 1 ya pasó por ahí: tiene diseño y está construido (su apartado «Estado»).
 
 En cada proyecto, «Lo que se quiere» es la descripción de Luis. «De qué se parte» es lo que había en el repositorio y en disco el 2026-12-01, comprobado ese día. «Para el diseño» son preguntas que quedaron a la vista al anotarlo; no son decisiones.
 
@@ -37,6 +37,14 @@ Probar los eventos de Veo, el software de la cámara de grabación: importar sus
 - Cómo se identifican el partido y los equipos (`Own` / `Opponent`) frente a `teams_games`, y los jugadores a partir del dorsal.
 - Orientación y escala de las coordenadas (`x`, `z` de 0 a 1 frente a 105×68; sentido del ataque en cada periodo).
 - Si los eventos de Veo van a las tablas de Instat, a unas propias o a unas comunes para todas las fuentes.
+
+### Estado
+
+- **Diseño:** `docs/superpowers/specs/2026-12-01-veo-events-design.md`, aprobado por Luis el 2026-12-01. Las preguntas del apartado anterior se responden en sus secciones 6 y 7.
+- **Plan:** `docs/superpowers/plans/2026-12-01-veo-events.md`, en once tareas, todas hechas.
+- **Construido y probado sin base de datos:** la traducción (`mtpy/lib/veo.py`), los pipelines `VeoGamesActions` y `VeoGamesEvents`, sus tablas `football.veo_games_actions` y `football.veo_games_events`, y el job `reference` con los datos de `data/reference/` (`mtpy/lib/reference.py`, `mtpy/jobs/Reference.py`). Comprobado además contra el partido de ejemplo con `tests/test_football_veo_sample.py`, que se salta si el CSV no está en `files/`: 2.220 acciones, 18 tiros (4 goles, 3 del Laredo y 1 del Bezana, como el marcador), 27 faltas, una de ellas penalti, y 956 pases que dan un evento cada uno.
+- **Nada se ha ejecutado contra una base de datos.** Las dos tablas de Veo no existen todavía en ninguna.
+- **Lo que queda es la puesta en marcha** (sección 6.8 del diseño), que decide Luis, paso a paso: comprobar a qué base de datos apunta la aplicación; crear las dos tablas con `create()` desde `notebooks/build/Models.ipynb`; ejecutar `reference` sin `apply`, revisar el plan y repetirlo con `apply`; mover el CSV a `files/veo/es-2627/CDL/veo-events-es-2627-5-3-12-cdl-a-bez.csv` (y, si se quiere, el vídeo a su lado) y ejecutar `rebulk` de las acciones y después de los eventos. Las órdenes están en la sección 6.1 del diseño y en `CLAUDE.md`.
 
 ## Proyecto 2 — Generación automática de eventos y seguimiento de un partido (event-tracking)
 
@@ -82,5 +90,5 @@ Continuar el desarrollo del modelo que genera eventos y sigue un partido de form
 Lo que quedó abierto al cerrar la preparación del repositorio está en `docs/AUDIT.md`. Lo más cercano a estos dos proyectos:
 
 - **Carga con transacción** (DAT-03, DAT-04): cualquier conector nuevo heredará el patrón de borrar y cargar.
-- **Datos de referencia** (REP-01): los cuadernos de `notebooks/build/` ya están versionados, pero `lib/besoccer`, del que sale `teams_games`, sigue solo en el monorepo.
+- **Datos de referencia** (REP-01): los cuadernos de `notebooks/build/` ya están versionados, pero `lib/besoccer`, del que salía `teams_games`, sigue solo en el monorepo. Desde el proyecto 1, competición, equipos y partidos se dan de alta desde `data/reference/` con el job `reference`; `players` y `games_players` siguen sin fuente aquí.
 - **Sesiones de Catapult pendientes** (REP-03).
