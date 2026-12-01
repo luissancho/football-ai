@@ -235,6 +235,7 @@ def test_setup_reads_the_instat_dictionaries_from_the_static_folder(football_app
         'competition_id = 3 AND day = 7 AND game_id = 99 AND team_id = 5'
     ),
     ('VeoGamesActions', {'cgame': {'competition_id': 3, 'day': 12, 'id': 99, 'team_id': 1}}, VEO_WHERE),
+    ('VeoGamesEvents', {'cgame': {'competition_id': 3, 'day': 12, 'id': 99, 'team_id': 1}}, VEO_WHERE),
 ])
 def test_remove_task_deletes_only_the_rows_of_its_chunk(football_app, name, state, where):
     """`remove_task` envía al adaptador un único `DELETE` sobre la tabla destino, acotado al chunk."""
@@ -284,6 +285,7 @@ def test_veo_chunks_are_listed_from_the_veo_folder(football_app, tmp_path):
     write_file(tmp_path, VEO_FILE)
     write_file(tmp_path, 'veo/es-2627/CDL/veo-video-es-2627-5-3-12-cdl-a-bez.mp4')
     assert build_pipeline('VeoGamesActions').get_chunks() == [VEO_CHUNK]
+    assert build_pipeline('VeoGamesEvents').get_chunks() == [VEO_CHUNK]
 
 
 def test_veo_actions_rebulk_deletes_the_game_and_loads_the_file(football_app, tmp_path, monkeypatch):
@@ -327,3 +329,46 @@ def test_veo_actions_end_as_failed_before_deleting_anything(football_app, tmp_pa
 
     assert football_app.db.statements == [] and pipeline.result['status'] == 'failed'
     assert all(word in pipeline.result['reason'] for word in words)
+
+
+def stub_veo_actions(monkeypatch, actions):
+    """Sustituye la lectura de las acciones del partido en la base de datos por `actions`."""
+    from mtpy.models import football as models
+
+    queries = []
+    monkeypatch.setattr(models.VeoGamesActions, 'get_results', lambda self, query=None, formatted=False: queries.append(query) or actions)
+    return queries
+
+
+def test_veo_events_rebulk_translates_the_actions_of_the_game(football_app, monkeypatch):
+    """`rebulk` lee las acciones del partido, borra sus eventos y carga los traducidos."""
+    from mtpy.lib import veo
+
+    pipeline = build_pipeline('VeoGamesEvents')
+    stub_veo_game(monkeypatch, VEO_GAME)
+    queries = stub_veo_actions(monkeypatch, veo.build_actions(veo.parse_source(match_rows())[0], VEO_GAME, {1: 'CD Laredo', 2: 'CD Bezana'}))
+
+    pipeline.run('rebulk', chunk=VEO_CHUNK, position=(1, 1))
+
+    delete, load = football_app.db.statements
+    assert queries == [{'filters': ['competition_id = 3', 'day = 12', 'game_id = 99']}]
+    assert delete == 'DELETE FROM football.veo_games_events WHERE {}'.format(VEO_WHERE)
+    assert load.startswith('INSERT INTO football.veo_games_events') and pipeline.result is None
+    assert pipeline.line[0] == '{}: 2 eventos de Veo (pass 1, shot 1)'.format(VEO_CHUNK)
+    assert pipeline.line[1] == 'Sin éxito conocido: shot 1'
+
+
+@pytest.mark.parametrize('actions, word', [('none', 'acciones'), ('untranslatable', 'ningún evento')])
+def test_veo_events_end_as_failed_before_deleting_anything(football_app, monkeypatch, actions, word):
+    """Sin acciones cargadas, o si de ellas no sale ningún evento, no se borra nada."""
+    from mtpy.lib import veo
+
+    pipeline = build_pipeline('VeoGamesEvents')
+    stub_veo_game(monkeypatch, VEO_GAME)
+    full = veo.build_actions(veo.parse_source(match_rows())[0], VEO_GAME, {1: 'CD Laredo', 2: 'CD Bezana'})
+    stub_veo_actions(monkeypatch, full.iloc[:0] if actions == 'none' else full[full.action == 'goal_kick'])
+
+    pipeline.run('rebulk', chunk=VEO_CHUNK, position=(1, 1))
+
+    assert football_app.db.statements == [] and pipeline.result['status'] == 'failed'
+    assert word in pipeline.result['reason']
