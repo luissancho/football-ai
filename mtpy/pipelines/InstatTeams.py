@@ -138,11 +138,26 @@ class InstatTeams(Pipeline):
         return self
 
     def remove_task(self, **kwargs):
+        """
+        Delete from the target table the rows of the competition of the chunk.
+
+        It needs the state left by `setup_task`.
+
+        Parameters
+        ----------
+        kwargs : dict
+            Task arguments passed by the pipeline run (`chunk`, `position`); not used here.
+
+        Returns
+        -------
+        Self
+            The pipeline, so that tasks can be chained.
+        """
         filters = [
             'competition_id = {}'.format(self.comp['id'])
         ]
 
         self.app.logger.debug('Delete...')
-        self.target.dal.query('DELETE FROM {} WHERE {}'.format(self.target.table, ' AND '.join(filters)))
+        self.target.execute('DELETE FROM {} WHERE {}'.format(self.target.table, ' AND '.join(filters)))
 
         return self

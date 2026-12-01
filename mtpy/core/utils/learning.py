@@ -203,8 +203,7 @@ def feature_stat_test(x, y):
     """
 
     if isinstance(y, str):
-        y = x[y]
-        x = x.drop(columns=[y])
+        x, y = x.drop(columns=[y]), x[y]
 
     x = to_pandas(x, pdtype='DataFrame')
     y = to_pandas(y, pdtype='Series')
@@ -240,8 +239,7 @@ def feature_regression(x, y, conf_int=0.95):
     """
 
     if isinstance(y, str):
-        y = x[y]
-        x = x.drop(columns=[y])
+        x, y = x.drop(columns=[y]), x[y]
 
     x = to_pandas(x, pdtype='DataFrame')
     y = to_pandas(y, pdtype='Series')

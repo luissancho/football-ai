@@ -196,7 +196,7 @@ def build_color_cat_map(
     mcolors.LinearSegmentedColormap
         A categorical color map.
     """
-    colors = [tuple(get_color(c, mode='rgb')) for c in colors]
+    colors = [mcolors.to_rgb(get_color(c)) for c in colors]
     N = n or len(colors)
 
     return mcolors.LinearSegmentedColormap.from_list('categorical', colors, N=N, gamma=gamma)
@@ -2612,20 +2612,16 @@ def plot_scatter(x, y, ax=None, show=True, path=None, **kwargs):
         ax.set_xlim(plt_params['xlim'])
     else:
         xlim_ = list(ax.get_xlim())
-        if np.abs(xlim_[0]) > 0:
-            xlim_[0] *= 0.95
-        if np.abs(xlim_[1]) > 0:
-            xlim_[1] *= 1.05
+        xlim_[0] -= 0.05 * np.abs(xlim_[0])
+        xlim_[1] += 0.05 * np.abs(xlim_[1])
         ax.set_xlim(xlim_)
 
     if plt_params['ylim'] is not None:
         ax.set_ylim(plt_params['ylim'])
     else:
         ylim_ = list(ax.get_ylim())
-        if np.abs(ylim_[0]) > 0:
-            ylim_[0] *= 0.95
-        if np.abs(ylim_[1]) > 0:
-            ylim_[1] *= 1.05
+        ylim_[0] -= 0.05 * np.abs(ylim_[0])
+        ylim_[1] += 0.05 * np.abs(ylim_[1])
         ax.set_ylim(ylim_)
 
     if not is_empty(plt_params['annot']):
@@ -3919,8 +3915,7 @@ def plot_feature_rank(x, y, return_df=False, ax=None, show=True, path=None, **kw
     )
 
     if isinstance(y, str):
-        y = x[y]
-        x = x.drop(columns=[y])
+        x, y = x.drop(columns=[y]), x[y]
 
     x = to_pandas(x, pdtype='DataFrame')
     y = to_pandas(y, pdtype='Series')
@@ -4514,8 +4509,7 @@ def print_feature_split(x, y, return_df=False, show=True, path=None, **kwargs):
     plt_params = get_params(_plt_params, None, 'plt_params', **kwargs)
 
     if isinstance(y, str):
-        y = x[y]
-        x = x.drop(columns=[y])
+        x, y = x.drop(columns=[y]), x[y]
 
     x = to_pandas(x, pdtype='DataFrame')
     y = to_pandas(y, pdtype='Series')

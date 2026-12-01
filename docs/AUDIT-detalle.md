@@ -16,7 +16,7 @@ Parámetros que se ignoran sin aviso:
 - `plot_series_ci`, `plot_series_cmp` y `plot_series_grid` declaran `log` y `fmt`; `plot_series` lee `ylog` e `yfmt`.
 - `:542-545` — dar `cm` solo para algunas columnas los descarta todos.
 - `:1950-1954` — `plot_kde` ignora su argumento `p`.
-- `:4465` — `plot_cmap` ignora `dpi`.
+- `:4460` — `plot_cmap` ignora `dpi`.
 
 Límites y ejes:
 
@@ -25,22 +25,22 @@ Límites y ejes:
 - `:887` — `set_ts_locator(None)` lanza `ValueError`; la rama `AutoDateLocator` de `:900-901` es inalcanzable.
 - `:878` — con `axis='both'` se comparte una misma instancia de localizador entre los dos ejes.
 - `:965`, `:977-978`, `:987-988` — `x or valor_por_defecto` descarta un 0 explícito (`set_note(x=0, y=0)` acaba en (0,025; −0,015)).
-- `:3312` — `plot_series_mesh` con índice numérico que no empieza en 0 deja vacías las etiquetas del eje X.
-- `:3485-3519` — la rejilla de meses del mapa de calendario dibuja siempre 12 polígonos en posiciones absolutas; con `full_year=False` quedan fuera del eje.
+- `:3308` — `plot_series_mesh` con índice numérico que no empieza en 0 deja vacías las etiquetas del eje X.
+- `:3481-3515` — la rejilla de meses del mapa de calendario dibuja siempre 12 polígonos en posiciones absolutas; con `full_year=False` quedan fuera del eje.
 
 Errores en casos concretos:
 
-- `:2783-2784` — `x.quantile` usa el argumento original en vez de la serie ya convertida: con `ndarray` lanza `AttributeError`.
-- `:2775` — `colors[cm_[i]]` lanza `KeyError` con colores hexadecimales.
-- `:2887`, `:2895` — `xticks`/`yticks` sin `xlim`/`ylim` lanzan `TypeError` en `plot_diverging` y `plot_regression_grid`.
-- `:2888`, `:2896` — `.astype(int)` trunca las etiquetas (2,4 / 2,0 / 1,6 salen como `2`, `1`, `1`).
-- `:3761` — `plot_regression_grid(grid=False)` lanza `IndexError`.
+- `:2779-2780` — `x.quantile` usa el argumento original en vez de la serie ya convertida: con `ndarray` lanza `AttributeError`.
+- `:2771` — `colors[cm_[i]]` lanza `KeyError` con colores hexadecimales.
+- `:2883`, `:2891` — `xticks`/`yticks` sin `xlim`/`ylim` lanzan `TypeError` en `plot_diverging` y `plot_regression_grid`.
+- `:2884`, `:2892` — `.astype(int)` trunca las etiquetas (2,4 / 2,0 / 1,6 salen como `2`, `1`, `1`).
+- `:3757` — `plot_regression_grid(grid=False)` lanza `IndexError`.
 - `:1745-1753` — histograma con pesos y `NaN`: `ValueError` por longitudes distintas.
 - `:1773` — un único valor distinto da un ancho de barra `NaN`.
 - `:2539` — `plot_missing_grid` falla salvo que haya al menos dos columnas parcialmente vacías y ninguna totalmente vacía.
-- `:4908` — `get_columns(d, dtypes=…)`, pero el argumento se llama `mtypes`: `plot_feature_grid` lanza siempre `TypeError`.
-- `:4268` — `plot_heatmap` con una lista de 2 colores: `TypeError: unhashable type: 'list'`.
-- `:4314-4322`, `:4336` — `plot_colors` con un solo mapa de color, o con `ax=`, lanza `TypeError`.
+- `:4902` — `get_columns(d, dtypes=…)`, pero el argumento se llama `mtypes`: `plot_feature_grid` lanza siempre `TypeError`.
+- `:4263` — `plot_heatmap` con una lista de 2 colores: `TypeError: unhashable type: 'list'`.
+- `:4309-4317`, `:4331` — `plot_colors` con un solo mapa de color, o con `ax=`, lanza `TypeError`.
 - `:414` — `get_color_map(None, 3, rtype='dict')` lanza `TypeError`.
 - `:139-140` — `get_color('a-b-c')` lanza `ValueError`; `get_color(None)`, `TypeError`.
 - `:1173` — `show_duplicates(show=True)` con las columnas por defecto lanza `KeyError`.
@@ -52,7 +52,7 @@ Salida:
 - `:1472` — las etiquetas polares se colocan en un radio fijo de 110.
 - `:1597` — `plot_series_ci` toma el color de la banda de `plt.gca()` y no de `ax`.
 
-Deprecaciones que hoy funcionan: `:3265` `Index.is_numeric` (desaparece en pandas 3; `DataFrame.applymap`, que estaba en `:3269`, ya es `DataFrame.map`: corregido); `:4699` `plt.cm.get_cmap` (retirada anunciada para matplotlib 3.11); `:4182`, `:5073` acceso posicional `Series[int]`; `:3378` `datetime.utcnow` (leído).
+Deprecaciones que hoy funcionan: `:3261` `Index.is_numeric` (desaparece en pandas 3; `DataFrame.applymap`, que estaba en `:3265`, ya es `DataFrame.map`: corregido); `:4693` `plt.cm.get_cmap` (retirada anunciada para matplotlib 3.11); `:4177`, `:5067` acceso posicional `Series[int]`; `:3374` `datetime.utcnow` (leído).
 
 Fuera del fichero: `helpers.is_timeseries` devuelve `False` para un `DatetimeIndex` con zona horaria, y `plot_series` lo trata como categórico.
 
@@ -60,11 +60,11 @@ Fuera del fichero: `helpers.is_timeseries` devuelve `False` para un `DatetimeInd
 
 - VZ-01 y VZ-18 bajo matplotlib 3.8.0 (la versión fijada): se espera el mismo resultado, no ejecutado.
 - `:770` — `dfi.export(…, max_rows=-1)` escribiendo en un objeto fichero con `dataframe_image` 0.2.3 (paquete no instalado).
-- `:4173-4176` — el `scatter` de clústeres pasa un `c=` de longitud completa para un subconjunto; queda tapado por la excepción anterior de `:4145`.
-- `:3569-3570` — `plot_calmap` aplica el máximo acumulado de `xlim` solo hacia delante; los paneles anteriores pueden quedar más estrechos.
-- `:4290` — las marcas de la barra de color asumen `vmax − vmin = 1`.
-- `:4431` — la barra de color común de `plot_heatmap_grid` usa la escala de la primera imagen.
-- `:4060` — `ax.flatten()` en `plot_geo_heatmap_grid` debería fallar con una rejilla 1×1.
+- `:4168-4171` — el `scatter` de clústeres pasa un `c=` de longitud completa para un subconjunto; queda tapado por la excepción anterior de `:4140`.
+- `:3565-3566` — `plot_calmap` aplica el máximo acumulado de `xlim` solo hacia delante; los paneles anteriores pueden quedar más estrechos.
+- `:4285` — las marcas de la barra de color asumen `vmax − vmin = 1`.
+- `:4426` — la barra de color común de `plot_heatmap_grid` usa la escala de la primera imagen.
+- `:4055` — `ax.flatten()` en `plot_geo_heatmap_grid` debería fallar con una rejilla 1×1.
 
 ### 1.3 Sin ejecutar (solo leído)
 
@@ -116,9 +116,9 @@ Sirve de punto de partida para las pruebas de la fase 2.
 `learning.py`:
 
 - `:171` — `silhouette_samples` incluye la etiqueta de ruido −1 como clúster, aunque la puntuación la excluye.
-- `:263-267` — con etiquetas {1, 2} devuelve p = 0 y OR = infinito sin avisar; con `y` booleano, `IndexError`; los coeficientes de MCO exponenciados se etiquetan como `odds_ratio`.
-- `:321`, `:368` — `ZeroDivisionError` cuando `y` no tiene positivos.
-- `:420` — la tolerancia usa `std/n` en lugar de `std/√n`.
+- `:261-265` — con etiquetas {1, 2} devuelve p = 0 y OR = infinito sin avisar; con `y` booleano, `IndexError`; los coeficientes de MCO exponenciados se etiquetan como `odds_ratio`.
+- `:319`, `:366` — `ZeroDivisionError` cuando `y` no tiene positivos.
+- `:418` — la tolerancia usa `std/n` en lugar de `std/√n`.
 
 `strings.py`:
 
@@ -145,7 +145,7 @@ Sirve de punto de partida para las pruebas de la fase 2.
 - `nlp.py:417` — `tokenizer.batch_encode_plus` no aparece definido en transformers 5.2.0; probable `AttributeError`.
 - `nlp.py:409` — `problem_type` es `None` en muchas configuraciones de Hugging Face; los modelos de una sola etiqueta pasarían por sigmoide en lugar de softmax.
 - `nlp.py:72`, `:133` — asignar `Defaults.stop_words` después de cargar el modelo probablemente no cambia `token.is_stop`.
-- `learning.py:276` — `np.linalg.eig` sobre una matriz simétrica podría devolver complejos.
+- `learning.py:274` — `np.linalg.eig` sobre una matriz simétrica podría devolver complejos.
 - `learning.py:103` — el valor por defecto de `n_init` en KMeans cambió entre scikit-learn 1.2 y 1.8: los clústeres pueden diferir entre entornos.
 
 ### 2.3 Sin cubrir

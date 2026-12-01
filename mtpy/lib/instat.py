@@ -1123,11 +1123,24 @@ class InstatGameEvents(object):
         )
 
     def remove_model(self, model):
+        """
+        Delete the rows of the loaded game from the table of one of its models.
+
+        Parameters
+        ----------
+        model : str
+            One of `'sequences'`, `'actions'`, `'events'` or `'plays'`.
+
+        Returns
+        -------
+        Any
+            Result of the adapter, or None when the model name is unknown.
+        """
         model_inst = self.get_model_instance(model)
         if model_inst is None:
             return
 
-        return model_inst.dal.query(
+        return model_inst.execute(
             'DELETE FROM {} WHERE {}'.format(model_inst.table, ' AND '.join(self.filters))
         )
 

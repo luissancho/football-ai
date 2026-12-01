@@ -2,8 +2,6 @@ import numpy as np
 import pandas as pd
 
 import matplotlib.colors as mcolors
-from mplsoccer import Pitch, VerticalPitch
-from moviepy.editor import VideoFileClip
 from PIL import Image
 
 from ..models import football as models
@@ -193,7 +191,57 @@ def build_game_timeline(data, sel_team=None):
     return gtl
 
 
+def build_pitch(orientation='horizontal', **pitch_params):
+    """
+    Build the mplsoccer pitch on which the pitch plots are drawn.
+
+    The library is imported here, when a pitch is actually built, so that the pipelines can use the lookups of
+    this module without `mplsoccer` being installed.
+
+    Parameters
+    ----------
+    orientation : str
+        `'vertical'` for a pitch attacking upwards; any other value gives a horizontal one.
+    pitch_params : dict
+        Keyword arguments for the pitch constructor.
+
+    Returns
+    -------
+    mplsoccer.Pitch or mplsoccer.VerticalPitch
+        The pitch, not drawn yet.
+    """
+    from mplsoccer import Pitch, VerticalPitch
+
+    if orientation == 'vertical':
+        return VerticalPitch(**pitch_params)
+
+    return Pitch(**pitch_params)
+
+
 def video_extract_event(vpath, t1, t2=None, msec=None, key=None):
+    """
+    Cut the seconds of an event out of a game video and save them next to it.
+
+    Parameters
+    ----------
+    vpath : str
+        Path of the `.mp4` video.
+    t1 : float
+        Second at which the event starts; rounded down.
+    t2 : float, optional
+        Second at which the event ends; rounded up. Defaults to `t1`.
+    msec : float, optional
+        Margin, in seconds, added before `t1` and after `t2`.
+    key : str, optional
+        Suffix added to the name of the clip.
+
+    Returns
+    -------
+    str or None
+        Path of the clip (`<video>__<t1>_<t2>[_<key>].mp4`), or None when the range is empty.
+    """
+    from moviepy import VideoFileClip
+
     t1 = int(np.floor(t1))
     t2 = int(np.ceil(t2)) if t2 is not None else t1
     msec = int(msec) if msec is not None else 0
@@ -210,13 +258,32 @@ def video_extract_event(vpath, t1, t2=None, msec=None, key=None):
     spath = vpath.replace('.mp4', f'__{suffix}.mp4')
 
     with VideoFileClip(vpath) as video:
-        clip = video.subclip(t1, t2)
+        clip = video.subclipped(t1, t2)
         clip.write_videofile(spath)
 
     return spath
 
 
 def video_extract_frame(vpath, t, key='s'):
+    """
+    Save the frame of a game video at a given instant as an image next to it.
+
+    Parameters
+    ----------
+    vpath : str
+        Path of the `.mp4` video.
+    t : float
+        Instant of the frame, in seconds.
+    key : str, optional
+        Suffix added to the name of the image.
+
+    Returns
+    -------
+    str
+        Path of the image (`<video>__<second>[_<key>].png`).
+    """
+    from moviepy import VideoFileClip
+
     t = float(t)
 
     suffix = str(int(np.floor(t)))
@@ -559,6 +626,33 @@ def plot_metrics_grid(data, grid, err=None, cmap=None, ax=None, show=True, path=
 
 
 def plot_pitch_scatter(x, y, ax=None, show=True, path=None, **kwargs):
+    """
+    Draw points on a 105x68 football pitch.
+
+    Parameters
+    ----------
+    x, y : array-like
+        Pitch coordinates of the points.
+    ax : matplotlib.axes.Axes, optional
+        Axes to draw on; a new figure is created when omitted.
+    show : bool
+        Whether to show the figure.
+    path : str, optional
+        File where the figure is saved.
+    **kwargs
+        Options, given by name or inside the `pitch_params`, `plt_params` and `fig_params` dicts; a name given
+        directly is ignored unless it is one of the defaults at the top of the function. The main ones are
+        `orientation` (`'horizontal'` or `'vertical'`), `s`, `cm`, `ecm` and `alpha` for the markers, `arrows` (True
+        to link consecutive points, or a list of `[x1, y1, x2, y2]`), `angles` (points whose angle to the goal is
+        shaded), `annot` (True to label with the index of `x`, or a list of labels) with `annot_loc`, `vlines` and
+        `hlines` for dashed guides, `title` and `note`.
+
+    Returns
+    -------
+    mplsoccer.Pitch, mplsoccer.VerticalPitch or None
+        The pitch built by `build_pitch` when drawing on a given `ax`; None when the function created its own
+        figure, which is closed once shown or saved.
+    """
     _pitch_params = dict(
         line_zorder=2, pitch_type='custom', pitch_length=105, pitch_width=68
     )
@@ -595,10 +689,7 @@ def plot_pitch_scatter(x, y, ax=None, show=True, path=None, **kwargs):
 
     fig, ax = create_figure(ax=ax, **fig_params)
 
-    if plt_params['orientation'] == 'vertical':
-        pitch = VerticalPitch(**pitch_params)
-    else:
-        pitch = Pitch(**pitch_params)
+    pitch = build_pitch(plt_params['orientation'], **pitch_params)
 
     pitch.draw(ax=ax)
 
@@ -715,6 +806,32 @@ def plot_pitch_scatter_grid(data, show=True, path=None, **kwargs):
 
 
 def plot_pitch_heatmap(x, y, ax=None, show=True, path=None, **kwargs):
+    """
+    Draw a heatmap of points on a 105x68 football pitch.
+
+    Parameters
+    ----------
+    x, y : array-like
+        Pitch coordinates of the points.
+    ax : matplotlib.axes.Axes, optional
+        Axes to draw on; a new figure is created when omitted.
+    show : bool
+        Whether to show the figure.
+    path : str, optional
+        File where the figure is saved.
+    **kwargs
+        Options, given by name or inside the `pitch_params`, `plt_params` and `fig_params` dicts; a name given
+        directly is ignored unless it is one of the defaults at the top of the function. There is also a
+        `kde_params` dict. The main options are `orientation` (`'horizontal'` or `'vertical'`), `bins`
+        (`'positional'`, `'kde'` or the bins of a regular grid), `stat` (`'count'` or `'probability'`), `cm`,
+        `show_points`, `annot` with `annot_zero` and `fontsize`, `title` and `note`.
+
+    Returns
+    -------
+    mplsoccer.Pitch, mplsoccer.VerticalPitch or None
+        The pitch built by `build_pitch` when drawing on a given `ax`; None when the function created its own
+        figure, which is closed once shown or saved.
+    """
     _pitch_params = dict(
         line_zorder=2, pitch_type='custom', pitch_length=105, pitch_width=68
     )
@@ -749,10 +866,7 @@ def plot_pitch_heatmap(x, y, ax=None, show=True, path=None, **kwargs):
 
     fig, ax = create_figure(ax=ax, **fig_params)
 
-    if plt_params['orientation'] == 'vertical':
-        pitch = VerticalPitch(**pitch_params)
-    else:
-        pitch = Pitch(**pitch_params)
+    pitch = build_pitch(plt_params['orientation'], **pitch_params)
 
     pitch.draw(ax=ax)
 
@@ -872,6 +986,36 @@ def plot_pitch_heatmap_grid(data, show=True, path=None, **kwargs):
 
 
 def plot_pitch_clip(data, sel_team, ax=None, show=True, path=None, **kwargs):
+    """
+    Draw the events of a play on a 105x68 football pitch: a marker per event with the number of the player,
+    arrows for shots, passes, interceptions and bad controls, dashed lines for the other moves, and the angle to
+    the goal of each shot.
+
+    Parameters
+    ----------
+    data : pandas.DataFrame
+        Events of the play, one per row, with the columns `team`, `num`, `position`, `event_type`, `event`,
+        `success`, `cx`, `cy`, `dx`, `dy` and `dst`. Rows with `dst` equal to 0 are skipped.
+    sel_team : str
+        Team drawn in blue, attacking the right goal; the other one is drawn in yellow.
+    ax : matplotlib.axes.Axes, optional
+        Axes to draw on; a new figure is created when omitted.
+    show : bool
+        Whether to show the figure.
+    path : str, optional
+        File where the figure is saved.
+    **kwargs
+        Options, given by name or inside the `pitch_params`, `plt_params` and `fig_params` dicts; a name given
+        directly is ignored unless it is one of the defaults at the top of the function. The main ones are
+        `orientation` (`'horizontal'` or `'vertical'`), `reverse` (swap the colours and goals of the teams), `s`,
+        `cm` and `ecm` (one value per event), `title` and `note`.
+
+    Returns
+    -------
+    mplsoccer.Pitch, mplsoccer.VerticalPitch or None
+        The pitch built by `build_pitch` when drawing on a given `ax`; None when the function created its own
+        figure, which is closed once shown or saved.
+    """
     _pitch_params = dict(
         line_zorder=2, pitch_type='custom', pitch_length=105, pitch_width=68
     )
@@ -967,10 +1111,7 @@ def plot_pitch_clip(data, sel_team, ax=None, show=True, path=None, **kwargs):
 
     fig, ax = create_figure(ax=ax, **fig_params)
 
-    if plt_params['orientation'] == 'vertical':
-        pitch = VerticalPitch(**pitch_params)
-    else:
-        pitch = Pitch(**pitch_params)
+    pitch = build_pitch(plt_params['orientation'], **pitch_params)
 
     pitch.draw(ax=ax)
 
