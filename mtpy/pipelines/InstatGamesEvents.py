@@ -1,6 +1,6 @@
 from ..models import football as models
 from ..core.worker import Pipeline
-from ..core.services import instat
+from ..lib import instat
 from ..lib.utils import get_competition, get_competitions_teams, get_games_chunks
 
 

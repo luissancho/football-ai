@@ -34,7 +34,7 @@ class CatapultSessions(Pipeline):
     source = mSource
     target = mTarget
 
-    path = 'football/catapult/{}-{}/{}/catapult-session-{}-{}-{}-{}-{}-{}-{}-{}.csv'
+    path = 'catapult/{}-{}/{}/catapult-session-{}-{}-{}-{}-{}-{}-{}-{}.csv'
 
     def __init__(self):
         super().__init__()
@@ -53,16 +53,27 @@ class CatapultSessions(Pipeline):
         return x
 
     def get_chunks(self):
-        items = self.app.fs.listdir('football/catapult')
+        """
+        List the chunks that have a session file under `catapult/`.
+
+        Sessions are the files `catapult/<tournament>-<season>/<TEAM>/catapult-session-<chunk>.csv`. Only names with
+        a one-digit level and group and a two-digit day are recognised.
+
+        Returns
+        -------
+        list[str]
+            Sorted chunk keys, as `tournament-season-level-group-day-team-loc-rival`.
+        """
+        items = self.app.fs.listdir('catapult')
         keys = [i for i in items if re.search(r'^[a-z]{2}-[0-9]{4}$', i)]
 
         chunks = []
 
         for key in keys:
-            items = self.app.fs.listdir('football/catapult/{}'.format(key))
+            items = self.app.fs.listdir('catapult/{}'.format(key))
             codes = [i for i in items if re.search(r'^[A-Z]{3}$', i)]
             for code in codes:
-                items = self.app.fs.listdir('football/catapult/{}/{}'.format(key, code))
+                items = self.app.fs.listdir('catapult/{}/{}'.format(key, code))
                 for i in items:
                     regex = re.search(r'^catapult-session-([a-z]{2}-[0-9]{4}-[0-9]{1}-[0-9]{1}-[0-9]{2}-[a-z]{3}-[a-z]{1}-[a-z]{3}).csv', i)
                     if regex:
@@ -71,6 +82,22 @@ class CatapultSessions(Pipeline):
         return sorted(chunks)
 
     def read_csv(self, path):
+        """
+        Read a Catapult session export into a frame with the columns of the source model.
+
+        Columns are assigned by position. Exports without the maximum deceleration and acceleration columns get
+        them added empty, and the dates are converted from Excel serial numbers.
+
+        Parameters
+        ----------
+        path : str
+            Path of the CSV file, relative to the data folder (`files/`).
+
+        Returns
+        -------
+        pandas.DataFrame
+            One row per player and split; empty when the file does not exist.
+        """
         if not self.app.fs.exists(path):
             return self.source.build_df()
 
@@ -90,11 +117,28 @@ class CatapultSessions(Pipeline):
             'date', 'split_start_time', 'split_end_time'
         ]] = df[[
             'date', 'split_start_time', 'split_end_time'
-        ]].astype(float).applymap(xlrd.xldate_as_datetime, datemode=0)
+        ]].astype(float).map(xlrd.xldate_as_datetime, datemode=0)
 
         return df
 
     def setup_task(self, **kwargs):
+        """
+        Look up in the database the competition, teams, game and players of the chunk.
+
+        The game is found by competition, team and day; the location and rival written in the chunk are not used.
+        A chunk whose game is not in `teams_games` ends the run as failed, before anything is read or deleted.
+
+        Parameters
+        ----------
+        kwargs : dict
+            Task arguments passed by the pipeline run; `chunk` is
+            `<tournament>-<season>-<level>-<group>-<day>-<team>-<h|a>-<rival>`.
+
+        Returns
+        -------
+        Self
+            The pipeline, so that tasks can be chained.
+        """
         chunk = kwargs.get('chunk', None)
 
         if chunk is None:
@@ -115,6 +159,15 @@ class CatapultSessions(Pipeline):
                 'day = {}'.format(day)
             ]
         })
+
+        if not self.cgame:
+            self.end({
+                'status': 'failed',
+                'reason': 'No hay partido de {} en la jornada {} de {} en teams_games'.format(
+                    team.upper(), int(day), '-'.join(self.ckey)
+                )
+            })
+
         self.cplayers = Players().get_results(query={
             'columns': [
                 'id', 'name', 'code', 'catapult_alias'
@@ -127,13 +180,42 @@ class CatapultSessions(Pipeline):
         return self
 
     def read_task(self, **kwargs):
+        """
+        Read the session file of the game found by `setup_task`.
+
+        The file name is rebuilt from the game stored in the database (day, location and rival), not copied from
+        the chunk: `catapult/<tournament>-<season>/<TEAM>/catapult-session-<chunk>.csv`, with the team folder in
+        upper case and the day in two digits. A file whose name disagrees with the game is not read: when the
+        rebuilt name does not exist the run ends as failed, so that `rebulk` does not delete the rows of the game
+        and then load nothing.
+
+        Parameters
+        ----------
+        kwargs : dict
+            Task arguments passed by the pipeline run (`chunk`, `position`); not used here.
+
+        Returns
+        -------
+        Self
+            The pipeline, so that tasks can be chained.
+        """
         tournament, season, level, group = self.ckey
-        day = self.cgame['day']
+        day = '{:02d}'.format(int(self.cgame['day']))
         loc = self.cgame['loc'][0]
         team = self.cteams.set_index('team_id').code.loc[self.cgame['team_id']].lower()
         rival = self.cteams.set_index('team_id').code.loc[self.cgame['team_rival_id']].lower()
 
-        path = self.path.format(tournament, season, team, tournament, season, level, group, day, team, loc, rival)
+        path = self.path.format(
+            tournament, season, team.upper(), tournament, season, level, group, day, team, loc, rival
+        )
+
+        if not self.app.fs.exists(path):
+            self.end({
+                'status': 'failed',
+                'reason': 'No existe el fichero {}, que es el nombre que corresponde al partido de la base de datos'.format(
+                    path
+                )
+            })
 
         self.data = self.read_csv(path)
 

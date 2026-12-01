@@ -14,6 +14,14 @@ venv/
 env.*
 *.env
 
+# Docker anchors patterns at the context root: these keep credentials, key material and git history out of the image
+.git
+**/*.env
+**/env.*
+**/*.key
+**/*.crt
+**/*.pem
+
 # To prevent storing dev/temporary container data
 *.csv
 /tmp/*

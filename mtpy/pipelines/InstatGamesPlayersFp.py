@@ -46,13 +46,23 @@ class InstatGamesPlayersFp(Pipeline):
         self.n_start = 10
 
     def get_chunks(self):
-        items = self.app.fs.listdir('football/instat')
+        """
+        List the chunks that have a game report under `instat/`.
+
+        Reports are the files `instat/<tournament>-<season>/games/instat-game-<chunk>-fp.xlsx`.
+
+        Returns
+        -------
+        list[str]
+            Sorted chunk keys, as `tournament-season-level-group-day-home-away`.
+        """
+        items = self.app.fs.listdir('instat')
         keys = [i for i in items if re.search(r'^[a-z]{2}-[0-9]{4}$', i)]
 
         chunks = []
 
         for key in keys:
-            items = self.app.fs.listdir('football/instat/{}/games'.format(key))
+            items = self.app.fs.listdir('instat/{}/games'.format(key))
             for i in items:
                 regex = re.search(r'^instat-game-([a-z]{2}-[0-9]{4}-[0-9]{1}-[0-9]{1}-[0-9]{2}-[a-z]{3}-[a-z]{3})-fp.xlsx', i)
                 if regex:
@@ -120,6 +130,19 @@ class InstatGamesPlayersFp(Pipeline):
         return df
 
     def setup_task(self, **kwargs):
+        """
+        Load what the chunk needs: its competition, teams and game from the database, and the Instat dictionary of positions from `static/`.
+
+        Parameters
+        ----------
+        kwargs : dict
+            Task arguments; `chunk` is the key `tournament-season-level-group-day-home-away`. Without a chunk nothing is loaded.
+
+        Returns
+        -------
+        Self
+            The pipeline, so that tasks can be chained.
+        """
         chunk = kwargs.get('chunk', None)
         if chunk is None:
             return self
@@ -143,7 +166,7 @@ class InstatGamesPlayersFp(Pipeline):
             ]
         })
 
-        self.positions = json.loads(self.app.fs.read('football/static/instat-positions.json'))
+        self.positions = json.loads(self.app.fs.read('static/instat-positions.json'))
 
         return self
 
@@ -183,6 +206,21 @@ class InstatGamesPlayersFp(Pipeline):
         return self
 
     def remove_task(self, **kwargs):
+        """
+        Delete from the target table the rows of the game of the chunk.
+
+        It needs the state left by `setup_task`.
+
+        Parameters
+        ----------
+        kwargs : dict
+            Task arguments passed by the pipeline run (`chunk`, `position`); not used here.
+
+        Returns
+        -------
+        Self
+            The pipeline, so that tasks can be chained.
+        """
         filters = [
             'competition_id = {}'.format(self.cgame['competition_id']),
             'day = {}'.format(self.cgame['day']),
@@ -190,6 +228,6 @@ class InstatGamesPlayersFp(Pipeline):
         ]
 
         self.app.logger.debug('Delete...')
-        self.target.dal.query('DELETE FROM {} WHERE {}'.format(self.target.table, ' AND '.join(filters)))
+        self.target.execute('DELETE FROM {} WHERE {}'.format(self.target.table, ' AND '.join(filters)))
 
         return self

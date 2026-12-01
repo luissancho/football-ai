@@ -1,0 +1,26 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(./.env)",
+      "Read(./deploy/*.env)",
+      "Read(./**/*.env)",
+      "Read(./**/env.*)"
+    ],
+    "ask": [
+      "Bash(python pipeline.py *)",
+      "Bash(python3 pipeline.py *)",
+      "Bash(python job.py *)",
+      "Bash(python3 job.py *)",
+      "Bash(python worker.py *)",
+      "Bash(python3 worker.py *)"
+    ],
+    "allow": [
+      "Bash(git status *)",
+      "Bash(git diff *)",
+      "Bash(git log *)",
+      "Bash(git show *)",
+      "Bash(git ls-files *)",
+      "Bash(python -m compileall *)"
+    ]
+  }
+}

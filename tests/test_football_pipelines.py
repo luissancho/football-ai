@@ -1,0 +1,256 @@
+"""Tests de los pipelines de fútbol sin base de datos ni red: importación, chunks, lectura de ficheros y borrado.
+
+La base de datos se sustituye por un adaptador SQL que anota las sentencias en lugar de ejecutarlas, y `files/` por
+una carpeta temporal con la misma disposición (`catapult/`, `instat/`, `static/`).
+"""
+import glob
+import json
+import os
+import sys
+import types
+
+import pandas as pd
+import pytest
+
+from mtpy.core.data import SQLAdapter
+from mtpy.core.io import FileSystem
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
+PIPELINES = sorted(
+    os.path.basename(path)[:-3] for path in glob.glob(os.path.join(ROOT, 'mtpy', 'pipelines', '*.py'))
+    if not os.path.basename(path).startswith('_')
+)
+GAME = {'competition_id': 3, 'day': 7, 'game_id': 99}
+TEAMS = pd.DataFrame({'team_id': [1, 2], 'code': ['CDL', 'GIM']})
+CATAPULT_GAME = {'competition_id': 3, 'day': 14, 'id': 99, 'team_id': 1, 'team_rival_id': 2, 'loc': 'away'}
+
+
+class RecordingAdapter(SQLAdapter):
+    """Adaptador SQL que anota en `statements` las sentencias recibidas y no abre ninguna conexión."""
+
+    def __init__(self):
+        super().__init__({}, 'test')
+        self.statements = []
+
+    def _build_client(self):
+        return self
+
+    def connect(self, force=False):
+        return self
+
+    def disconnect(self):
+        return self
+
+    def execute(self, query, **kwargs):
+        self.statements.append(' '.join(str(query).split()))
+
+
+@pytest.fixture
+def football_app(fresh_app, tmp_path):
+    """`App` con la carpeta temporal como `files/`, un logger mudo y el adaptador que anota sentencias."""
+    def quiet(*args, **kwargs):
+        return None
+
+    fresh_app.set('logger', types.SimpleNamespace(debug=quiet, info=quiet, error=quiet))
+    fresh_app.set('fs', FileSystem(str(tmp_path)))
+    fresh_app.set('fspath', str(tmp_path))
+    fresh_app.set('db', RecordingAdapter())
+    return fresh_app
+
+
+def build_pipeline(name):
+    """Pipeline `name` recién construido, resuelto por el registro de `mtpy.pipelines` como hace `pipeline.py`."""
+    from mtpy import pipelines
+
+    return getattr(pipelines, name)()
+
+
+def write_file(root, relative, content=''):
+    """Escribe `content` en `relative` bajo la carpeta de datos temporal, creando las carpetas que falten."""
+    path = os.path.join(str(root), relative)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w') as handle:
+        handle.write(content)
+
+
+def stub_lookups(monkeypatch, pipeline):
+    """Sustituye las consultas de competición y equipos del módulo del pipeline por valores fijos."""
+    module = sys.modules[type(pipeline).__module__]
+    monkeypatch.setattr(module, 'get_competition', lambda ckey: {'id': 3})
+    monkeypatch.setattr(module, 'get_competitions_teams', lambda competition_id: TEAMS)
+
+
+@pytest.mark.parametrize('name', PIPELINES)
+def test_every_pipeline_imports_and_is_built_with_its_actions(football_app, name):
+    """Cada fichero de `mtpy/pipelines` se importa y su pipeline se construye con las acciones de carga y borrado."""
+    assert {'bulk', 'rebulk', 'remove'} <= set(build_pipeline(name).pipes)
+
+
+def test_catapult_chunks_are_listed_from_the_catapult_folder(football_app, tmp_path):
+    """`get_chunks` lista las sesiones guardadas en `catapult/<torneo>-<temporada>/<EQUIPO>/`."""
+    write_file(tmp_path, 'catapult/es-2223/CDL/catapult-session-es-2223-4-1-10-cdl-a-gim.csv')
+    assert build_pipeline('CatapultSessions').get_chunks() == ['es-2223-4-1-10-cdl-a-gim']
+
+
+@pytest.mark.parametrize('name, suffix', [('InstatGamesPlayersFp', 'fp'), ('InstatGamesPlayersGk', 'gk')])
+def test_instat_game_chunks_are_listed_from_the_instat_folder(football_app, tmp_path, name, suffix):
+    """`get_chunks` lista los informes de partido guardados en `instat/<torneo>-<temporada>/games/`."""
+    write_file(tmp_path, 'instat/es-2223/games/instat-game-es-2223-2-1-01-rac-vil-{}.xlsx'.format(suffix))
+    assert build_pipeline(name).get_chunks() == ['es-2223-2-1-01-rac-vil']
+
+
+def test_catapult_reads_the_session_file_of_its_game(football_app, tmp_path):
+    """`read_task` lee el CSV de la sesión en `catapult/` con las columnas del modelo fuente y las fechas de Excel."""
+    pipeline = build_pipeline('CatapultSessions')
+    columns = list(pipeline.source.meta)
+    dates = ('date', 'split_start_time', 'split_end_time')
+    header = ['Max Deceleration (m/s/s)' if column == 'max_deceleration' else column for column in columns]
+    values = ['45000.5' if column in dates else '1' for column in columns]
+    write_file(
+        tmp_path, 'catapult/es-2223/CDL/catapult-session-es-2223-4-1-10-cdl-a-gim.csv',
+        '{}\n{}\n'.format(','.join(header), ','.join(values))
+    )
+    pipeline.ckey = ['es', '2223', '4', '1']
+    pipeline.cgame = {'day': 10, 'loc': 'away', 'team_id': 1, 'team_rival_id': 2}
+    pipeline.cteams = TEAMS
+
+    pipeline.read_task()
+
+    assert pipeline.rows == 1 and list(pipeline.data.columns) == columns
+    assert pipeline.data.date.iloc[0] == pd.Timestamp('2023-03-15 12:00')
+
+
+def test_catapult_looks_for_the_session_file_as_it_is_named_on_disk(football_app, tmp_path, monkeypatch):
+    """`read_task` busca la sesión con el día a dos cifras y la carpeta del equipo en mayúsculas, como se guarda."""
+    pipeline = build_pipeline('CatapultSessions')
+    write_file(tmp_path, 'catapult/es-2223/CDL/catapult-session-es-2223-4-1-07-cdl-a-gim.csv')
+    searched = []
+    monkeypatch.setattr(pipeline, 'read_csv', lambda path: searched.append(path) or pd.DataFrame())
+    pipeline.ckey = ['es', '2223', '4', '1']
+    pipeline.cgame = {'day': 7, 'loc': 'away', 'team_id': 1, 'team_rival_id': 2}
+    pipeline.cteams = TEAMS
+
+    pipeline.read_task()
+
+    assert searched == ['catapult/es-2223/CDL/catapult-session-es-2223-4-1-07-cdl-a-gim.csv']
+
+
+def stub_catapult_game(monkeypatch, pipeline, game):
+    """Sustituye las consultas de `setup_task` de Catapult: competición, equipos, partido (`game`) y jugadores."""
+    from mtpy.models import football as models
+
+    stub_lookups(monkeypatch, pipeline)
+    monkeypatch.setattr(models.TeamsGames, 'get_row', lambda self, query=None: game)
+    monkeypatch.setattr(models.Players, 'get_results', lambda self, query=None: pd.DataFrame(
+        columns=['id', 'name', 'code', 'catapult_alias']
+    ))
+
+
+def write_session_file(root, relative, pipeline):
+    """Escribe en `relative` una sesión de Catapult de una fila: split `all`, 90 minutos y fechas de Excel."""
+    columns = list(pipeline.source.meta)
+    values = {'date': '45000.5', 'split_start_time': '45000.5', 'split_end_time': '45000.5', 'split': 'all', 'time': '5400'}
+    header = ['Max Deceleration (m/s/s)' if column == 'max_deceleration' else column for column in columns]
+    write_file(root, relative, '{}\n{}\n'.format(','.join(header), ','.join(values.get(column, '1') for column in columns)))
+
+
+def test_catapult_rebulk_deletes_the_rows_of_the_game_and_loads_its_session_file(football_app, tmp_path, monkeypatch):
+    """Con el fichero del partido en su sitio, `rebulk` borra las filas del partido y carga las de la sesión."""
+    pipeline = build_pipeline('CatapultSessions')
+    stub_catapult_game(monkeypatch, pipeline, CATAPULT_GAME)
+    write_session_file(tmp_path, 'catapult/es-2223/CDL/catapult-session-es-2223-4-1-14-cdl-a-gim.csv', pipeline)
+
+    pipeline.run('rebulk', chunk='es-2223-4-1-14-cdl-a-gim', position=(1, 1))
+
+    delete, load = football_app.db.statements
+    table = pipeline.target.table
+    assert delete == 'DELETE FROM {} WHERE competition_id = 3 AND day = 14 AND game_id = 99 AND team_id = 1'.format(table)
+    assert load.startswith('INSERT INTO {}'.format(table)) and pipeline.result is None
+
+
+def test_catapult_rebulk_deletes_nothing_when_the_session_file_is_missing(football_app, monkeypatch):
+    """Si no existe el fichero que corresponde al partido, `rebulk` termina como fallido sin borrar sus filas."""
+    pipeline = build_pipeline('CatapultSessions')
+    stub_catapult_game(monkeypatch, pipeline, CATAPULT_GAME)
+
+    pipeline.run('rebulk', chunk='es-2223-4-1-14-cdl-h-gim', position=(1, 1))
+
+    assert football_app.db.statements == []
+    assert pipeline.result['status'] == 'failed'
+    assert 'catapult/es-2223/CDL/catapult-session-es-2223-4-1-14-cdl-a-gim.csv' in pipeline.result['reason']
+
+
+@pytest.mark.parametrize('action', ['rebulk', 'remove'])
+def test_catapult_ends_the_chunk_as_failed_when_its_game_is_not_in_the_database(football_app, monkeypatch, action):
+    """Si `teams_games` no tiene el partido del chunk, la ejecución termina como fallida y dice qué partido falta."""
+    pipeline = build_pipeline('CatapultSessions')
+    stub_catapult_game(monkeypatch, pipeline, {})
+
+    pipeline.run(action, chunk='es-2324-5-3-35-cdl-a-gim', position=(1, 1))
+
+    assert football_app.db.statements == []
+    assert pipeline.result['status'] == 'failed'
+    assert 'CDL' in pipeline.result['reason'] and '35' in pipeline.result['reason']
+
+
+@pytest.mark.parametrize('name, attributes', [
+    ('InstatPlayersFp', {'countries': 'static/instat-countries.json', 'positions': 'static/instat-positions.json'}),
+    ('InstatPlayersGk', {'countries': 'static/instat-countries.json'}),
+    ('InstatGamesPlayersFp', {'positions': 'static/instat-positions.json'}),
+])
+def test_setup_reads_the_instat_dictionaries_from_the_static_folder(football_app, tmp_path, monkeypatch, name, attributes):
+    """`setup_task` carga los diccionarios de países y posiciones de `static/`, sin prefijo `football/`."""
+    from mtpy.models import football as models
+
+    pipeline = build_pipeline(name)
+    stub_lookups(monkeypatch, pipeline)
+    monkeypatch.setattr(models.InstatGames, 'get_row', lambda self, query=None: GAME)
+    for path in attributes.values():
+        write_file(tmp_path, path, json.dumps({'source': path}))
+    chunk = 'es-2223-2-1-07-cdl-gim' if name == 'InstatGamesPlayersFp' else 'es-2223-2-1'
+
+    pipeline.setup_task(chunk=chunk)
+
+    assert {attribute: getattr(pipeline, attribute) for attribute in attributes} == {
+        attribute: {'source': path} for attribute, path in attributes.items()
+    }
+
+
+@pytest.mark.parametrize('name, state, where', [
+    ('InstatGames', {'comp': {'id': 3}, 'day': 7}, 'competition_id = 3 AND day = 7'),
+    ('InstatGamesTeams', {'comp': {'id': 3}, 'day': 7}, 'competition_id = 3 AND day = 7'),
+    ('InstatGamesTeams', {'comp': {'id': 3}, 'day': None}, 'competition_id = 3'),
+    ('InstatTeams', {'comp': {'id': 3}}, 'competition_id = 3'),
+    ('InstatPlayersFp', {'comp': {'id': 3}}, 'competition_id = 3'),
+    ('InstatPlayersGk', {'comp': {'id': 3}}, 'competition_id = 3'),
+    ('InstatGamesPlayersFp', {'cgame': GAME}, 'competition_id = 3 AND day = 7 AND game_id = 99'),
+    ('InstatGamesPlayersGk', {'cgame': GAME}, 'competition_id = 3 AND day = 7 AND game_id = 99'),
+    (
+        'CatapultSessions', {'cgame': {'competition_id': 3, 'day': 7, 'id': 99, 'team_id': 5}},
+        'competition_id = 3 AND day = 7 AND game_id = 99 AND team_id = 5'
+    ),
+])
+def test_remove_task_deletes_only_the_rows_of_its_chunk(football_app, name, state, where):
+    """`remove_task` envía al adaptador un único `DELETE` sobre la tabla destino, acotado al chunk."""
+    pipeline = build_pipeline(name)
+    for attribute, value in state.items():
+        setattr(pipeline, attribute, value)
+
+    pipeline.remove_task()
+
+    assert football_app.db.statements == ['DELETE FROM {} WHERE {}'.format(pipeline.target.table, where)]
+
+
+def test_game_events_remove_model_deletes_the_rows_of_the_game(football_app):
+    """`InstatGameEvents.remove_model` borra de la tabla del modelo las filas del partido cargado."""
+    from mtpy.lib import instat
+
+    game = instat.InstatGameEvents()
+    game.filters = ['competition_id = 3', 'day = 7', 'game_id = 99']
+
+    game.remove_model('actions')
+
+    table = game.get_model_instance('actions').table
+    assert football_app.db.statements == [
+        'DELETE FROM {} WHERE competition_id = 3 AND day = 7 AND game_id = 99'.format(table)
+    ]

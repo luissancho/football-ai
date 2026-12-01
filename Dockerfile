@@ -24,35 +24,45 @@ RUN apt-get update \
     && ln -s /usr/local/bin/supercronic-linux-amd64 /usr/local/bin/supercronic \
     && ln -sf /bin/bash /bin/sh
 
-# Setup application root
-RUN mkdir -p /app
-WORKDIR /app
-
 # Python requirements
-COPY ./requirements.txt ./
-RUN pip install -r ./requirements.txt
+COPY requirements.txt /tmp/requirements.txt
+RUN pip install -r /tmp/requirements.txt
 
 # Configure crontab schedules
-COPY ./deploy/docker/crontab /etc/crontab
+COPY deploy/docker/crontab /etc/crontab
 
 # Configure NGINX
-COPY ./deploy/docker/nginx.conf /etc/nginx/nginx.conf
+COPY deploy/docker/nginx.conf /etc/nginx/nginx.conf
 
 # Configure Supervisord
-COPY ./deploy/docker/supervisord.conf /etc/supervisord.conf
+COPY deploy/docker/supervisord.conf /etc/supervisord.conf
 
 # Init script
-COPY ./deploy/docker/init.sh /usr/local/bin/init.sh
+COPY deploy/docker/init.sh /usr/local/bin/init.sh
 RUN chmod +x /usr/local/bin/init.sh
+
+RUN addgroup --gid 10001 docker \
+    && adduser --disabled-password --uid 10001 --ingroup docker docker \
+    && mkdir -p /run /var/log /var/cache /var/lib /etc/nginx /etc/supervisor \
+    && chown -R docker:docker /run /var/log /var/cache /var/lib /etc/nginx /etc/supervisor \
+    && chmod -R g=u /run /var/log /var/cache /var/lib /etc/nginx /etc/supervisor
+
+# Setup application root
+ENV APP_PATH /app
+RUN mkdir -p ${APP_PATH}
+WORKDIR ${APP_PATH}
+
+# Commit baked into the image (the app reads it when there is no .git)
+ARG GIT_COMMIT=
+ENV GIT_COMMIT=${GIT_COMMIT}
 
 # App source code
 COPY . .
 RUN mkdir -p files log
 
-# Run container as non-root user and set permissions
-RUN addgroup --gid 10001 docker \
-    && adduser --disabled-password --uid 10001 --ingroup docker docker \
-    && chown -R docker:docker /app /run /var/log /var/cache /var/lib
+# Set permissions
+RUN chown -R docker:docker ${APP_PATH} \
+    && chmod -R g=u ${APP_PATH}
 
 USER docker
 EXPOSE 8042

@@ -1,5 +1,7 @@
 import inspect
+import functools
 import itertools
+import warnings
 import numpy as np
 import pandas as pd
 from scipy import fftpack
@@ -86,7 +88,9 @@ class Stat(metaclass=StatMeta):
 
         self.data = array_adjust(self.data, 0)
         if self.weights is not None:
-            self.weights = array_adjust(self.weights, 0)
+            # Own copy: the weights are rescaled in place below, and the caller's array (often reused row
+            # after row, as a pandas Series) must not be touched
+            self.weights = np.array(array_adjust(self.weights, 0), dtype=float, copy=True)
         else:
             self.weights = np.ones(len(self.data))
         
@@ -129,7 +133,7 @@ class Stat(metaclass=StatMeta):
             self.data = self.data[x_in]
             self.weights = self.weights[x_in]
         elif action == 'group':
-            self.data = np.where(x_in, self.data, np.max(self.data[x_in]))
+            self.data = np.clip(self.data, np.min(self.data[x_in]), np.max(self.data[x_in]))
 
         return self.set_params()
     
@@ -159,14 +163,17 @@ class Stat(metaclass=StatMeta):
 
     @pstatic
     def quantile(self, q: float) -> float:
-        sind = np.argsort(self.data[self.vind])
-        values = self.data[sind]
-        cweights = np.cumsum(self.weights[sind])
+        data = self.data[self.vind]
+        weights = self.weights[self.vind]
+
+        sind = np.argsort(data)
+        values = data[sind]
+        cweights = np.cumsum(weights[sind])
 
         tgt = q * self.neff
-        i = np.searchsorted(cweights, tgt)
+        i = min(int(np.searchsorted(cweights, tgt)), len(values) - 1)
 
-        if np.isclose(tgt, cweights[i]) and i < self.neff - 1:
+        if np.isclose(tgt, cweights[i]) and i < len(values) - 1:
             return (values[i] + values[i + 1]) / 2
 
         return values[i]
@@ -180,8 +187,8 @@ class Stat(metaclass=StatMeta):
 
     @pstatic
     def conf(self, alpha: int | float = 0.05) -> float:
-        if alpha >= 1:  # Corresponding to a multiple of sigma (std)
-            q = erf(alpha / np.sqrt(2))
+        if alpha >= 1:  # Corresponding to a multiple of sigma (std): two-sided coverage erf(n / sqrt(2))
+            q = (1 + erf(alpha / np.sqrt(2))) / 2
         else:
             q = 1 - alpha / 2
 
@@ -200,8 +207,8 @@ class Stat(metaclass=StatMeta):
 
     @pstatic
     def conf_mean(self, alpha: float = 0.05) -> float:
-        if alpha >= 1:  # Corresponding to a multiple of sigma (std)
-            q = erf(alpha / np.sqrt(2))
+        if alpha >= 1:  # Corresponding to a multiple of sigma (std): two-sided coverage erf(n / sqrt(2))
+            q = (1 + erf(alpha / np.sqrt(2))) / 2
         else:
             q = 1 - alpha / 2
 
@@ -257,6 +264,7 @@ class Kernel(object):
         bw: list | int | float | Literal['scott', 'silverman', 'isj'] = 'isj',
         n_iter: int = 1,
         min_delta: Optional[float] = None,
+        bw_cap: Optional[float] = None,
         verbose: int = 0
     ) -> None:
         self.verbose = verbose  # Print progress
@@ -268,6 +276,9 @@ class Kernel(object):
         self.bw = bw
         self.n_iter = n_iter
         self.min_delta = min_delta
+        # Cap of the adaptive bandwidth of each point, in pilot (fixed) bandwidths: where the density of the data
+        # falls (the edges of the series) the adaptive bandwidth widens without limit; `None` leaves it free
+        self.bw_cap = bw_cap
 
         self.nobs, self.kvar = array_shape(self.data)
         self.data = array_adjust(self.data, self.kvar)
@@ -281,8 +292,12 @@ class Kernel(object):
             self.weights = np.ones(self.nobs)
             self.neff = self.nobs
 
+        # Use a plain list: `np.repeat` on a string builds a fixed-width string array that would
+        # truncate the numeric bandwidths assigned below (e.g. 71.62 -> 71.0 with dtype '<U3').
         if not is_array(self.bw):
-            self.bw = np.repeat(self.bw, self.kvar)
+            self.bw = [self.bw] * self.kvar
+        else:
+            self.bw = list(self.bw)
 
         for i in np.arange(self.kvar):
             if isinstance(self.bw[i], str):
@@ -314,21 +329,26 @@ class Kernel(object):
         i_sq = np.array(i_sq, dtype=np.float64)
         a_sq = np.array(a_sq, dtype=np.float64)
 
-        ell = 7
-        f = 0.5 * np.pi ** (2 * ell) * np.sum(np.power(i_sq, ell) * a_sq * np.exp(-i_sq * np.power(np.pi, 2) * x))
-
-        for s in np.arange(2, ell)[::-1]:
-            # Step 1: estimate t_s from |f^(s+1)|^2
-            k0 = np.prod(np.arange(1, 2 * s, 2)) / np.sqrt(0.5 * np.pi)
-            k1 = (1 + 0.5 ** (s + 0.5)) / 3
-            time = np.power(k1 * k0 / (n * f), 2 / (3 + 2 * s))
-
-            # Step 2: estimate |f^s| from t_s
-            f = 0.5 * np.power(np.pi, 2 * s) * np.sum(
-                np.power(i_sq, s) * a_sq * np.exp(-i_sq * np.power(np.pi, 2) * time)
+        # Far from the root `exp(-i_sq·pi²·x)` underflows to 0 and the result is -inf, the value `isj_root`
+        # expects to keep growing its bracket: the divisions by zero on the way are not errors
+        with np.errstate(divide='ignore', over='ignore', invalid='ignore'):
+            ell = 7
+            f = 0.5 * np.pi ** (2 * ell) * np.sum(
+                np.power(i_sq, ell) * a_sq * np.exp(-i_sq * np.power(np.pi, 2) * x)
             )
 
-        return x - np.power(2 * n * np.sqrt(np.pi) * f, -0.4)
+            for s in np.arange(2, ell)[::-1]:
+                # Step 1: estimate t_s from |f^(s+1)|^2
+                k0 = np.prod(np.arange(1, 2 * s, 2)) / np.sqrt(0.5 * np.pi)
+                k1 = (1 + 0.5 ** (s + 0.5)) / 3
+                time = np.power(k1 * k0 / (n * f), 2 / (3 + 2 * s))
+
+                # Step 2: estimate |f^s| from t_s
+                f = 0.5 * np.power(np.pi, 2 * s) * np.sum(
+                    np.power(i_sq, s) * a_sq * np.exp(-i_sq * np.power(np.pi, 2) * time)
+                )
+
+            return x - np.power(2 * n * np.sqrt(np.pi) * f, -0.4)
 
     @staticmethod
     def isj_root(fn, n, args, maxiter=100):
@@ -336,7 +356,7 @@ class Kernel(object):
         bw = 0.
 
         lb = 0.
-        rb = 0.01 * (n - 50) / 1000
+        rb = 1e-12 + 0.01 * (n - 50) / 1000  # Tiny offset so that the bracket can grow when n <= 50
 
         found = False
         iter = 0
@@ -380,6 +400,9 @@ class Kernel(object):
         x_range = x.max() - x.min()
         nobs = x.shape[0]
 
+        # Floor for the bandwidth: 2*pi times the mean spacing between sorted observations. It prevents
+        # bandwidths narrower than the data resolution (e.g. poll dates) and is also the fallback value
+        # when the fixed-point equation has no root.
         dist = np.diff(np.sort(x))
         min_bw = 2 * np.pi * np.mean(dist)
         min_t = np.power(min_bw / x_range, 2)
@@ -484,6 +507,11 @@ class Kernel(object):
         if self.verbose > 1:
             print('Iterations performed: {}'.format(n))
 
+        # Cap of the final bandwidth of each point at `bw_cap` times the pilot, once, after the last iteration: only
+        # the points beyond the cap (the edges, where the data thins out) change; the iterations stay uncapped
+        if self.bw_cap is not None:
+            kbw = np.minimum(kbw, self.bw_cap * np.asarray(bw, dtype=float))
+
         if ret_iter:
             return kbw, kbws[:n + 1]
 
@@ -518,6 +546,12 @@ class Kernel(object):
         return kws
 
 
+@functools.lru_cache(maxsize=4096)
+def t_quantile(q: float, dof: float) -> float:
+    """Quantile `q` of a Student t with `dof` degrees of freedom, remembered: the local fits ask for few."""
+    return float(t.ppf(q, dof))
+
+
 class Estimator(object):
 
     def __init__(
@@ -525,6 +559,7 @@ class Estimator(object):
         x: np.ndarray,
         y: Optional[np.ndarray] = None,
         weights: Optional[np.ndarray] = None,
+        groups: Optional[np.ndarray] = None,
         verbose: int = 0
     ) -> None:
         self.verbose = verbose  # Print progress
@@ -532,6 +567,7 @@ class Estimator(object):
         self.exog = None
         self.endog = None
         self.weights = None
+        self.groups = None  # Cluster of each observation (e.g. the pollster), for the robust covariance
 
         self.nobs = None
         self.neff = None
@@ -545,13 +581,14 @@ class Estimator(object):
         self.pred = None
         self.result = None
 
-        self.build_input(x, y, weights)
+        self.build_input(x, y, weights, groups)
 
     def build_input(
         self,
         x: np.ndarray | pd.Series,
         y: Optional[np.ndarray] = None,
-        weights: Optional[np.ndarray] = None
+        weights: Optional[np.ndarray] = None,
+        groups: Optional[np.ndarray] = None
     ) -> Self:
         if y is not None:
             self.exog = np.array(x)
@@ -576,6 +613,13 @@ class Estimator(object):
         else:
             self.weights = np.ones((self.nobs, 1))
             self.neff = self.nobs
+
+        if groups is not None:
+            self.groups = np.asarray(groups).reshape(-1)
+            if self.groups.shape[0] != self.nobs:
+                raise ValueError('Param `groups` must have one value per observation.')
+        else:
+            self.groups = None
 
         self.is_ts = np.repeat(False, self.kvar)
         self.ranges = []
@@ -612,11 +656,12 @@ class Estimator(object):
         p: Optional[np.ndarray] = None
     ) -> Self:
         if p is None:
-            self.pred = self.exog.copy()
-        else:
-            self.pred = np.array(p)
+            # `exog` is already numeric (dates were converted to deltas in `build_input`)
+            self.pred = np.array(self.exog, dtype=np.float64)
 
-        self.pred = array_adjust(self.pred, self.kvar)
+            return self
+
+        self.pred = array_adjust(np.array(p), self.kvar)
 
         for i in np.arange(self.kvar):
             if self.is_ts[i]:
@@ -665,11 +710,18 @@ class LeastSquaresEstimator(Estimator):
         x: np.ndarray,
         y: Optional[np.ndarray] = None,
         weights: Optional[np.ndarray] = None,
+        groups: Optional[np.ndarray] = None,
         poly_deg: int = 1,
-        cov_type: Optional[Literal['hac']] = 'hac',
+        cov_type: Optional[Literal['hac', 'hc1', 'cluster']] = 'hac',
         cov_kwargs: Optional[dict[str, Any]] = None,
         verbose: int = 0
     ) -> None:
+        """
+        Weighted least squares (Kish effective sample size, see `build_input`) with a robust covariance of the
+        coefficients: `'hac'` (Newey-West over the row order), `'hc1'` (heteroskedasticity-robust sandwich) or
+        `'cluster'` (sandwich over the `groups` of the observations: the residuals of a group may be
+        correlated, e.g. the polls of one pollster), all with the small-sample factor `neff / dof`.
+        """
         self.poly_deg = poly_deg
         self.cov_type = cov_type
         self.cov_kwargs = cov_kwargs if cov_kwargs is not None else dict()
@@ -677,8 +729,11 @@ class LeastSquaresEstimator(Estimator):
         self.wexog = None
         self.wendog = None
         self.wresid = None
+        self.xvars = None  # Variables of the observations, before the polynomial design (`exog`)
+        self.points = None  # Prediction points, before the polynomial design (`pred`): the index of the result
 
         self.dof = None  # Degrees of freedom
+        self.dof_t = None  # Degrees of freedom of the t reference of the bands (`G - 1` with cluster covariance)
         self.scale = None  # Variance scale parameter
         self.covb = None  # Covariance params
         self.mcov = None  # Covariance matrix
@@ -688,15 +743,16 @@ class LeastSquaresEstimator(Estimator):
         self.perr = None  # Standard error of the predictions
         self.cint = None  # Prediction intervals
 
-        super().__init__(x, y, weights=weights, verbose=verbose)
+        super().__init__(x, y, weights=weights, groups=groups, verbose=verbose)
 
     def build_input(
         self,
         x: np.ndarray,
         y: Optional[np.ndarray] = None,
-        weights: Optional[np.ndarray] = None
+        weights: Optional[np.ndarray] = None,
+        groups: Optional[np.ndarray] = None
     ) -> Self:
-        super().build_input(x, y, weights)
+        super().build_input(x, y, weights, groups)
 
         if self.endog is not None:
             vind = np.isfinite(self.endog).any(axis=1)
@@ -704,22 +760,26 @@ class LeastSquaresEstimator(Estimator):
             self.exog = self.exog[vind]
             self.endog = self.endog[vind]
             self.weights = self.weights[vind]
+            if self.groups is not None:
+                self.groups = self.groups[vind]
 
             self.nobs = self.exog.shape[0]
             self.neff = np.square(np.sum(self.weights)) / np.sum(np.square(self.weights))
             self.weights *= self.neff / self.weights.sum()
 
+        self.xvars = self.exog
         if self.poly_deg == 1:
             exog = np.column_stack([np.ones(self.exog.shape[0]), self.exog])
         else:
-            exog = np.ones(self.exog.shape[0])
+            exog = np.ones((self.exog.shape[0], 1))  # a column also with poly_deg 0 (the weighted mean)
             for p in np.arange(1, self.poly_deg + 1):
                 for combination in itertools.combinations_with_replacement(np.arange(self.exog.shape[1]), p):
                     term = np.prod(self.exog[:, combination], axis=1)
                     exog = np.column_stack([exog, term])
 
         self.exog = exog
-        self.dof = self.neff - self.poly_deg - self.kvar
+        self.dof = self.neff - self.exog.shape[1]  # Effective sample size minus number of coefficients
+        self.dof_t = self.dof
 
         if self.dof <= 0:
             raise ValueError('Degrees of freedom must be greater than zero.')
@@ -736,11 +796,19 @@ class LeastSquaresEstimator(Estimator):
     ) -> Self:
         super().build_pred(p)
 
-        if self.pred.shape[1] <= self.kvar:
+        # Without points the prediction is on the observations, whose design matrix `exog` already is; points given
+        # as a design matrix keep their linear terms
+        if p is None:
+            self.points = self.xvars
+        elif self.pred.shape[1] > self.kvar:
+            self.points = self.pred[:, 1:(self.kvar + 1)]
+        else:
+            self.points = self.pred
+        if p is not None and self.pred.shape[1] <= self.kvar:
             if self.poly_deg == 1:
                 pred = np.column_stack([np.ones(self.pred.shape[0]), self.pred])
             else:
-                pred = np.ones(self.pred.shape[0])
+                pred = np.ones((self.pred.shape[0], 1))
                 for p in np.arange(1, self.poly_deg + 1):
                     for combination in itertools.combinations_with_replacement(np.arange(self.pred.shape[1]), p):
                         term = np.prod(self.pred[:, combination], axis=1)
@@ -752,40 +820,67 @@ class LeastSquaresEstimator(Estimator):
 
     def get_robust_cov(
         self,
-        cov_type: Optional[Literal['hac']] = None,
+        cov_type: Optional[Literal['hac', 'hc1', 'cluster']] = None,
         hac_lags: int = 1,
         kernel: Literal['bartlett'] = 'bartlett'
     ) -> np.ndarray:
+        """
+        Sandwich covariance of the coefficients, `covb · Σ · covb`, with `Σ` built from the scores
+        `s_i = (w x e)_i` (whitened design times whitened residual):
+
+        - `'hac'`: Newey-West with `hac_lags` lags over the row order and `kernel` weights.
+        - `'hc1'`: `Σ_i s_i s_iᵀ` (heteroskedasticity-robust).
+        - `'cluster'`: `Σ_g u_g u_gᵀ` with `u_g = Σ_{i ∈ g} s_i` over the `groups` of the observations, with the
+          CR1 factor `G / (G − 1) · (neff − 1) / neff`; the sum of the scores of a group is robust to any
+          correlation inside it. The bands then use a t with `G − 1` degrees of freedom (`dof_t`). Without
+          groups, or with a single one, it falls back to `'hc1'` with a warning.
+
+        All of them carry the small-sample factor `neff / dof` (`n / (n − k)` with equal weights), so with
+        equal weights `'hc1'` is the HC1 of statsmodels and `'cluster'` its `cov_type='cluster'` (CR1).
+        """
+        xu = self.wexog * self.wresid
+        labels, inverse = np.unique(self.groups, return_inverse=True) if self.groups is not None else (None, None)
+        self.dof_t = self.dof
+
         if cov_type == 'hac':
             # Newey-West (HAC) with kernel weights
             kernel_fn = getattr(Kernel, 'kernel_' + kernel)
-
-            xu = self.wexog * self.wresid
 
             kws = kernel_fn(hac_lags + 1)
             sigma = kws[0] * np.dot(xu.T, xu)
             for lag in np.arange(1, hac_lags + 1):
                 s = np.dot(xu[lag:].T, xu[:-lag])
                 sigma += kws[lag] * (s + s.T)
-
-            # HAC adjusted variance/covariance matrix
-            mcov = self.covb @ sigma @ self.covb.T
-
-            # Sample size correction (adjust model variance for small sample sizes)
-            mcov *= self.neff / self.dof
+            factor = 1.
+        elif cov_type == 'cluster' and labels is not None and labels.shape[0] >= 2:
+            ug = np.zeros((labels.shape[0], xu.shape[1]))
+            np.add.at(ug, inverse, xu)
+            sigma = np.dot(ug.T, ug)
+            # CR1: `G / (G − 1) · (n − 1) / (n − k)`, with `neff` for `n`; the bands use `G − 1` degrees of freedom
+            factor = labels.shape[0] / (labels.shape[0] - 1.) * (self.neff - 1.) / self.neff
+            self.dof_t = min(self.dof, labels.shape[0] - 1)
+        elif cov_type in ('hc1', 'cluster'):
+            if cov_type == 'cluster':
+                warnings.warn('Cluster covariance without groups (or with a single one): using `hc1` instead')
+            sigma = np.dot(xu.T, xu)
+            factor = 1.
         else:
             raise ValueError('Param `cov_type` does not exist.')
+
+        # Robust variance/covariance matrix, with the sample size correction (small samples)
+        mcov = self.covb @ sigma @ self.covb.T * factor * self.neff / self.dof
 
         return mcov
 
     @property
     def r2_score(self) -> float:
-        resid = self.wresid.squeeze()
-        y = self.wendog.squeeze()
-        y_bar = np.mean(y)
+        resid = self.resid.squeeze()
+        y = self.endog.squeeze()
+        weights = self.weights.squeeze()
+        y_bar = np.average(y, weights=weights)
 
-        ssr = np.sum(np.square(resid))
-        sst = np.sum(np.square(y - y_bar))
+        ssr = np.sum(weights * np.square(resid))
+        sst = np.sum(weights * np.square(y - y_bar))
 
         return 1 - (ssr / sst)
 
@@ -814,22 +909,37 @@ class LeastSquaresEstimator(Estimator):
 
         return self
 
+    def predict_values(
+        self,
+        p: Optional[np.ndarray] = None,
+        alpha: Optional[float] = None
+    ) -> np.ndarray:
+        """
+        The arithmetic of `predict`, without its table: the mean at each point, and with `alpha` the standard
+        error of the prediction (`perr`) and the half-width of its band (`cint`), kept in the estimator. The
+        local regression calls it at a single point for each of its fits.
+        """
+        self.build_pred(p)
+
+        y_hat = np.dot(self.pred, self.coef).squeeze()
+
+        if alpha is not None:
+            # self.perr = np.sqrt(np.diag(self.pred @ self.mcov @ self.pred.T))
+            self.perr = np.sqrt(np.einsum('ij,jk,ik->i', self.pred, self.mcov, self.pred))
+            self.cint = t_quantile(1 - alpha / 2, float(self.dof_t)) * self.perr
+
+        return y_hat
+
     def predict(
         self,
         p: Optional[np.ndarray] = None,
         alpha: Optional[float] = None
     ) -> pd.Series | pd.DataFrame:
-        self.build_pred(p)
+        y_hat = self.predict_values(p, alpha)
 
-        y_hat = np.dot(self.pred, self.coef).squeeze()
-
-        result = pd.Series(y_hat, index=pd.MultiIndex.from_arrays(self.pred[:, 1:(self.kvar + 1)].T), name='mean')
+        result = pd.Series(y_hat, index=pd.MultiIndex.from_arrays(self.points.T), name='mean')
 
         if alpha is not None:
-            # self.perr = np.sqrt(np.diag(self.pred @ self.mcov @ self.pred.T))
-            self.perr = np.sqrt(np.einsum('ij,jk,ik->i', self.pred, self.mcov, self.pred))
-            self.cint = t.ppf(1 - alpha / 2, self.dof) * self.perr
-
             result = pd.DataFrame(result)
             result['cmin'] = y_hat - self.cint
             result['cmax'] = y_hat + self.cint
@@ -863,32 +973,44 @@ class LocalKernelEstimator(Estimator):
         x: np.ndarray,
         y: Optional[np.ndarray] = None,
         weights: Optional[np.ndarray] = None,
+        groups: Optional[np.ndarray] = None,
         kernel: Literal['gaussian'] = 'gaussian',
         bw_type: Literal['fixed', 'adaptive'] = 'adaptive',
         bw: int | float | tuple[int | float] | Literal['scott', 'silverman', 'isj'] = 'isj',
         bw_kwargs: Optional[dict[str, Any]] = None,
+        bw_cap: Optional[float] = None,
         poly_deg: int = 1,
-        cov_type: Optional[Literal['hac']] = 'hac',
+        cov_type: Optional[Literal['hac', 'hc1', 'cluster']] = 'hac',
         cov_kwargs: Optional[dict[str, Any]] = None,
         verbose: int = 0
     ) -> None:
+        """
+        Local polynomial regression with kernel weights (`Kernel`): at each prediction point a
+        `LeastSquaresEstimator` is fitted on the observations with a non-negligible kernel weight, with the
+        robust covariance `cov_type` (`'cluster'` needs `groups`, one per observation; the local fit gets
+        the groups of its window). `bw_cap` caps the adaptive bandwidth of each point at `bw_cap` times the
+        pilot bandwidth (see `Kernel`); `None` leaves it free.
+        """
         self.kernel = kernel
         self.bw_type = bw_type
         self.bw = bw
         self.bw_kwargs = bw_kwargs if bw_kwargs is not None else dict()
+        self.bw_cap = bw_cap
 
         self.poly_deg = poly_deg
         self.cov_type = cov_type
         self.cov_kwargs = cov_kwargs if cov_kwargs is not None else dict()
 
-        super().__init__(x, y, weights=weights, verbose=verbose)
+        super().__init__(x, y, weights=weights, groups=groups, verbose=verbose)
 
     @property
     def r2_score(self) -> float:
         y = self.endog.squeeze()
         weights = self.weights.squeeze()
 
+        result = self.result  # `predict` overwrites `result`; restore it afterwards
         y_hat = self.predict().values
+        self.result = result
         y_bar = np.average(y_hat, weights=weights)
 
         r2_numer = np.square(np.sum(weights * (y - y_bar) * (y_hat - y_bar)))
@@ -903,8 +1025,32 @@ class LocalKernelEstimator(Estimator):
             kernel=self.kernel,
             bw_type=self.bw_type,
             bw=self.bw,
+            bw_cap=self.bw_cap,
             **self.bw_kwargs
         )
+
+    def local_mask(
+        self,
+        kws: np.ndarray,
+        pos: int
+    ) -> np.ndarray:
+        """
+        Observations that enter the local regression at the prediction point `pos`.
+
+        Parameters
+        ----------
+        kws : np.ndarray
+            Pairwise kernel weights (`Kernel.get_weights`), one row per prediction point.
+        pos : int
+            Position of the prediction point.
+
+        Returns
+        -------
+        np.ndarray
+            Boolean mask, one entry per observation: the kernel weight times the (rescaled) observation weight
+            is at least `1e-2`.
+        """
+        return np.abs(kws[pos] * self.weights.squeeze()) >= 1e-2
 
     def get_local_estimator(
         self,
@@ -912,19 +1058,24 @@ class LocalKernelEstimator(Estimator):
         pos: int
     ) -> Optional[LeastSquaresEstimator]:
         weights = kws[pos] * self.weights.squeeze()
-        vind = np.abs(weights) >= 1e-2
+        vind = self.local_mask(kws, pos)
 
         if not np.isfinite(self.endog[vind]).any():
             return
 
-        return LeastSquaresEstimator(
-            self.exog[vind],
-            self.endog[vind],
-            weights=weights[vind],
-            poly_deg=self.poly_deg,
-            cov_type=self.cov_type,
-            cov_kwargs=self.cov_kwargs
-        )
+        try:
+            return LeastSquaresEstimator(
+                self.exog[vind],
+                self.endog[vind],
+                weights=weights[vind],
+                groups=None if self.groups is None else self.groups[vind],
+                poly_deg=self.poly_deg,
+                cov_type=self.cov_type,
+                cov_kwargs=self.cov_kwargs
+            )
+        except ValueError:
+            # Not enough effective observations in this window: the prediction is left as NaN
+            return
 
     def fit(
         self,
@@ -945,32 +1096,34 @@ class LocalKernelEstimator(Estimator):
 
         kws = self.get_kernel().get_weights(self.pred)
 
-        if alpha is not None:
-            result = pd.DataFrame(
-                columns=['mean', 'cmin', 'cmax', 'err', 'nobs', 'neff'],
-                index=pd.MultiIndex.from_arrays(self.pred.T)
-            )
-        else:
-            result = pd.Series(
-                index=pd.MultiIndex.from_arrays(self.pred.T),
-                name='mean'
-            )
+        # One row per prediction point: each local fit predicts its own point only (it used to predict them all
+        # and keep one), and the table is assembled once at the end
+        columns = ['mean', 'cmin', 'cmax', 'err', 'nobs', 'neff'] if alpha is not None else ['mean']
+        values = np.full((self.pred.shape[0], len(columns)), np.nan)
 
         locs_ = tqdm(np.arange(self.pred.shape[0])) if self.verbose > 1 else np.arange(self.pred.shape[0])
-        for pos in locs_:
-            loc_est = self.get_local_estimator(kws, pos)
+        # The local fits repeat the same warning (e.g. the cluster fallback) at every point: emit each once
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            for pos in locs_:
+                loc_est = self.get_local_estimator(kws, pos)
 
-            if loc_est is not None:
-                rloc = loc_est.fit(self.pred, alpha=alpha)
+                if loc_est is not None:
+                    y_hat = float(loc_est.fit().predict_values(self.pred[pos:(pos + 1)], alpha))
 
-                if not isinstance(rloc.index, pd.MultiIndex):
-                    rloc.index = pd.MultiIndex.from_arrays([rloc.index])
+                    if alpha is not None:
+                        cint, perr = float(loc_est.cint[0]), float(loc_est.perr[0])
+                        values[pos] = [y_hat, y_hat - cint, y_hat + cint, perr, loc_est.nobs, loc_est.neff]
+                    else:
+                        values[pos] = y_hat
+        for category, message in dict.fromkeys((w.category, str(w.message)) for w in caught):
+            warnings.warn(message, category, stacklevel=2)
 
-                if alpha is not None:
-                    rloc['nobs'] = loc_est.nobs
-                    rloc['neff'] = loc_est.neff
-
-                result.loc[tuple(self.pred[pos])] = rloc.loc[tuple(self.pred[pos])]
+        index = pd.MultiIndex.from_arrays(self.pred.T)
+        if alpha is not None:
+            result = pd.DataFrame(values, columns=columns, index=index)
+        else:
+            result = pd.Series(values[:, 0], index=index, name='mean')
 
         for i in np.arange(self.kvar):
             if self.is_ts[i]:
@@ -1024,9 +1177,10 @@ class KernelDensityEstimator(Estimator):
         self,
         x: np.ndarray,
         y: Optional[np.ndarray] = None,
-        weights: Optional[np.ndarray] = None
+        weights: Optional[np.ndarray] = None,
+        groups: Optional[np.ndarray] = None
     ) -> Self:
-        super().build_input(x, y, weights)
+        super().build_input(x, y, weights, groups)
 
         self.data = self.exog.copy()
         if self.endog is not None:
@@ -1065,17 +1219,29 @@ class KernelDensityEstimator(Estimator):
         y = self.data[:, -1] if self.kvar > 1 else None
         w = self.weights.squeeze()
 
-        x_samp = Stat(x, weights=w, dropna=True, outliers=self.outliers, n_dev=self.n_dev)
-        if y is not None:
-            y_samp = Stat(y, weights=w, dropna=True, outliers=self.outliers, n_dev=self.n_dev)
-            vind = np.all(np.vstack([x_samp.vind, y_samp.vind]), axis=0)
-        else:
-            vind = x_samp.vind
+        def limits(v):
+            fin = np.isfinite(v)
+            samp = Stat(v[fin], weights=w[fin])
+            return samp.dev(self.n_dev) if self.n_dev >= 1 else samp.ci(1 - self.n_dev)
 
-        x = x[vind]
+        x_min, x_max = limits(x)
+        x_in = np.isfinite(x) & (x >= x_min) & (x <= x_max)
         if y is not None:
-            y = y[vind]
-        w = w[vind]
+            y_min, y_max = limits(y)
+            y_in = np.isfinite(y) & (y >= y_min) & (y <= y_max)
+            vind = x_in & y_in
+        else:
+            vind = x_in
+
+        if self.outliers == 'remove':
+            x = x[vind]
+            if y is not None:
+                y = y[vind]
+            w = w[vind]
+        else:  # 'group': clip the outliers to the inner range
+            x = np.clip(x, np.min(x[x_in]), np.max(x[x_in]))
+            if y is not None:
+                y = np.clip(y, np.min(y[y_in]), np.max(y[y_in]))
 
         self.data = array_adjust(x, 1)
         if self.kvar > 1:

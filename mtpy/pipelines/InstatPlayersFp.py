@@ -126,6 +126,19 @@ class InstatPlayersFp(Pipeline):
         return df
 
     def setup_task(self, **kwargs):
+        """
+        Load what the chunk needs: its competition and teams from the database, and the Instat dictionaries of countries and positions from `static/`.
+
+        Parameters
+        ----------
+        kwargs : dict
+            Task arguments; `chunk` is the key `tournament-season-level-group`. Without a chunk nothing is loaded.
+
+        Returns
+        -------
+        Self
+            The pipeline, so that tasks can be chained.
+        """
         chunk = kwargs.get('chunk', None)
         if chunk is None:
             return self
@@ -135,8 +148,8 @@ class InstatPlayersFp(Pipeline):
         self.comp = get_competition(self.ckey)
         self.cteams = get_competitions_teams(self.comp['id'])
 
-        self.countries = json.loads(self.app.fs.read('football/static/instat-countries.json'))
-        self.positions = json.loads(self.app.fs.read('football/static/instat-positions.json'))
+        self.countries = json.loads(self.app.fs.read('static/instat-countries.json'))
+        self.positions = json.loads(self.app.fs.read('static/instat-positions.json'))
 
         return self
 
@@ -172,11 +185,26 @@ class InstatPlayersFp(Pipeline):
         return self
 
     def remove_task(self, **kwargs):
+        """
+        Delete from the target table the rows of the competition of the chunk.
+
+        It needs the state left by `setup_task`.
+
+        Parameters
+        ----------
+        kwargs : dict
+            Task arguments passed by the pipeline run (`chunk`, `position`); not used here.
+
+        Returns
+        -------
+        Self
+            The pipeline, so that tasks can be chained.
+        """
         filters = [
             'competition_id = {}'.format(self.comp['id'])
         ]
 
         self.app.logger.debug('Delete...')
-        self.target.dal.query('DELETE FROM {} WHERE {}'.format(self.target.table, ' AND '.join(filters)))
+        self.target.execute('DELETE FROM {} WHERE {}'.format(self.target.table, ' AND '.join(filters)))
 
         return self
