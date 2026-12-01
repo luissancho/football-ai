@@ -14,6 +14,7 @@ import pytest
 
 from mtpy.core.data import SQLAdapter
 from mtpy.core.io import FileSystem
+from tests.veo_samples import GAME as VEO_GAME, match_rows, veo_rows
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 PIPELINES = sorted(
@@ -23,6 +24,10 @@ PIPELINES = sorted(
 GAME = {'competition_id': 3, 'day': 7, 'game_id': 99}
 TEAMS = pd.DataFrame({'team_id': [1, 2], 'code': ['CDL', 'GIM']})
 CATAPULT_GAME = {'competition_id': 3, 'day': 14, 'id': 99, 'team_id': 1, 'team_rival_id': 2, 'loc': 'away'}
+VEO_CHUNK = 'es-2627-5-3-12-cdl-a-bez'
+VEO_FILE = 'veo/es-2627/CDL/veo-events-es-2627-5-3-12-cdl-a-bez.csv'
+VEO_TEAMS = pd.DataFrame({'team_id': [1, 2], 'code': ['CDL', 'BEZ'], 'name': ['CD Laredo', 'CD Bezana']})
+VEO_WHERE = 'competition_id = 3 AND day = 12 AND game_id = 99'
 
 
 class RecordingAdapter(SQLAdapter):
@@ -229,6 +234,7 @@ def test_setup_reads_the_instat_dictionaries_from_the_static_folder(football_app
         'CatapultSessions', {'cgame': {'competition_id': 3, 'day': 7, 'id': 99, 'team_id': 5}},
         'competition_id = 3 AND day = 7 AND game_id = 99 AND team_id = 5'
     ),
+    ('VeoGamesActions', {'cgame': {'competition_id': 3, 'day': 12, 'id': 99, 'team_id': 1}}, VEO_WHERE),
 ])
 def test_remove_task_deletes_only_the_rows_of_its_chunk(football_app, name, state, where):
     """`remove_task` envía al adaptador un único `DELETE` sobre la tabla destino, acotado al chunk."""
@@ -254,3 +260,70 @@ def test_game_events_remove_model_deletes_the_rows_of_the_game(football_app):
     assert football_app.db.statements == [
         'DELETE FROM {} WHERE competition_id = 3 AND day = 7 AND game_id = 99'.format(table)
     ]
+
+
+def stub_veo_game(monkeypatch, game):
+    """Sustituye las consultas de competición, equipos y partido de los pipelines de Veo."""
+    from mtpy.models import football as models
+
+    module = sys.modules['mtpy.pipelines.VeoGamesActions']
+    monkeypatch.setattr(module, 'get_competition', lambda ckey: {'id': 3})
+    monkeypatch.setattr(module, 'get_competitions_teams', lambda competition_id: VEO_TEAMS)
+    monkeypatch.setattr(models.TeamsGames, 'get_row', lambda self, query=None: game)
+
+
+def write_veo_file(root, rows):
+    """Escribe `rows` como el CSV de Veo del partido de prueba, con BOM, donde lo busca el pipeline."""
+    path = os.path.join(str(root), VEO_FILE)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    rows.to_csv(path, index=False, encoding='utf-8-sig')
+
+
+def test_veo_chunks_are_listed_from_the_veo_folder(football_app, tmp_path):
+    """`get_chunks` lista los ficheros guardados en `veo/<torneo>-<temporada>/<EQUIPO>/`."""
+    write_file(tmp_path, VEO_FILE)
+    write_file(tmp_path, 'veo/es-2627/CDL/veo-video-es-2627-5-3-12-cdl-a-bez.mp4')
+    assert build_pipeline('VeoGamesActions').get_chunks() == [VEO_CHUNK]
+
+
+def test_veo_actions_rebulk_deletes_the_game_and_loads_the_file(football_app, tmp_path, monkeypatch):
+    """Con el fichero en su sitio, `rebulk` borra las acciones del partido y carga las del CSV."""
+    pipeline = build_pipeline('VeoGamesActions')
+    stub_veo_game(monkeypatch, VEO_GAME)
+    odd = {'eventType': 'FootballOffside', 'periodTimeMs': 70000, 'attr_outcome': 'post'}
+    write_veo_file(tmp_path, match_rows(odd).assign(attr_new=1))
+
+    pipeline.run('rebulk', chunk=VEO_CHUNK, position=(1, 1))
+
+    delete, load = football_app.db.statements
+    assert delete == 'DELETE FROM football.veo_games_actions WHERE {}'.format(VEO_WHERE)
+    assert load.startswith('INSERT INTO football.veo_games_actions') and pipeline.result is None
+    assert pipeline.line == [
+        '{}: 8 acciones de Veo'.format(VEO_CHUNK),
+        'Aviso: columnas nuevas en el fichero: attr_new',
+        'Aviso: tipos de evento no reconocidos: offside',
+        'Aviso: desenlaces de tiro no reconocidos: post',
+        'Aviso: goles en el fichero 0-0, marcador en teams_games 3-1',
+    ]
+
+
+@pytest.mark.parametrize('chunk, game, rows, words', [
+    (VEO_CHUNK, VEO_GAME, None, [VEO_FILE]),
+    (VEO_CHUNK, {}, 'match', ['CDL', '12']),
+    ('es-2627-5-3-12-xxx-a-bez', VEO_GAME, 'match', ['XXX']),
+    ('es-2627-5-3-12', VEO_GAME, 'match', ['chunk']),
+    (VEO_CHUNK, VEO_GAME, 'no_column', ['videoTimeMs']),
+    (VEO_CHUNK, VEO_GAME, 'no_direction', ['sentido del ataque']),
+])
+def test_veo_actions_end_as_failed_before_deleting_anything(football_app, tmp_path, monkeypatch, chunk, game, rows, words):
+    """Sin fichero, sin partido, sin el equipo en la competición, con un chunk mal escrito o con un CSV que no se puede fiar, no se borra nada."""
+    pipeline = build_pipeline('VeoGamesActions')
+    stub_veo_game(monkeypatch, game)
+    frames = {'match': match_rows(), 'no_column': match_rows().drop(columns=['videoTimeMs']), 'no_direction': veo_rows({}, {})}
+    if rows is not None:
+        write_veo_file(tmp_path, frames[rows])
+
+    pipeline.run('rebulk', chunk=chunk, position=(1, 1))
+
+    assert football_app.db.statements == [] and pipeline.result['status'] == 'failed'
+    assert all(word in pipeline.result['reason'] for word in words)
