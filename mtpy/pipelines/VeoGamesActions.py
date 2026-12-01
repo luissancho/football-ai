@@ -1,6 +1,6 @@
 import pandas as pd
 import re
-from typing import NoReturn
+from typing import NoReturn, Optional
 
 from ..models.sources.football import VeoGamesActions as mSource
 from ..models.football import VeoGamesActions as mTarget, TeamsGames
@@ -57,6 +57,29 @@ class VeoGamesActions(Pipeline):
             Explanation shown in the run summary, in Spanish.
         """
         self.end({'status': 'failed', 'reason': reason})
+
+    def summary(self, chunk, **kwargs) -> Optional[str]:
+        """
+        Give the summary line of a run that ended as failed, so that `pipeline.py` prints its reason.
+
+        `Pipeline.run` calls this hook only when the run left a result and no line of its own.
+
+        Parameters
+        ----------
+        chunk : str, optional
+            Chunk of the run.
+        kwargs : dict
+            The other arguments of the run; not used here.
+
+        Returns
+        -------
+        str or None
+            `'<chunk>: fallido (<reason>)'` for a failed run; `None` otherwise.
+        """
+        if isinstance(self.result, dict) and self.result.get('status') == 'failed':
+            return '{}: fallido ({})'.format(chunk, self.result.get('reason'))
+
+        return None
 
     def get_chunks(self) -> list[str]:
         """
@@ -152,8 +175,8 @@ class VeoGamesActions(Pipeline):
         Read the events file of the game found by `setup_task`.
 
         The file name is rebuilt from the game stored in the database (day, location and rival), not copied from
-        the chunk: `veo/<tournament>-<season>/<TEAM>/veo-events-<chunk>.csv`. When it does not exist, or the file
-        cannot be trusted (`veo.parse_source`), the run ends as failed. The columns of the file that are not in the
+        the chunk: `veo/<tournament>-<season>/<TEAM>/veo-events-<chunk>.csv`. When it does not exist, is empty or is
+        not a well-formed CSV, or cannot be trusted (`veo.parse_source`), the run ends as failed. The columns of the file that are not in the
         source model are kept in `self.notes`, since the extract stage drops them from the data.
 
         Parameters
@@ -182,7 +205,10 @@ class VeoGamesActions(Pipeline):
                 'No existe el fichero {}, que es el nombre que corresponde al partido de la base de datos'.format(path)
             )
 
-        raw = pd.read_csv('{}/{}'.format(self.app.fspath, path), encoding='utf-8-sig')
+        try:
+            raw = pd.read_csv('{}/{}'.format(self.app.fspath, path), encoding='utf-8-sig')
+        except (pd.errors.EmptyDataError, pd.errors.ParserError) as error:
+            self.fail('No se puede leer el fichero {} como CSV: {}'.format(path, error))
 
         try:
             self.data, extra = veo.parse_source(raw)

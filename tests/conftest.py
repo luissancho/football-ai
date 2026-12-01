@@ -9,12 +9,12 @@ import types
 
 import pytest
 
-from mtpy.core.data import SQLAdapter
-from mtpy.core.io import FileSystem
-
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
+
+from mtpy.core.data import SQLAdapter  # noqa: E402  (importable once the root is in sys.path)
+from mtpy.core.io import FileSystem  # noqa: E402
 
 
 @pytest.fixture

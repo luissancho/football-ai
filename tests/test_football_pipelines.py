@@ -295,6 +295,31 @@ def test_veo_actions_end_as_failed_before_deleting_anything(football_app, tmp_pa
     assert all(word in pipeline.result['reason'] for word in words)
 
 
+@pytest.mark.parametrize('content', ['', 'id,matchId\n1,m1\n2,m1,x,y\n'])
+def test_veo_actions_end_as_failed_when_the_file_cannot_be_read(football_app, tmp_path, monkeypatch, content):
+    """Un CSV vacío o mal formado termina como fallido, nombrando el fichero y sin borrar nada."""
+    pipeline = build_pipeline('VeoGamesActions')
+    stub_veo_game(monkeypatch, VEO_GAME)
+    write_file(tmp_path, VEO_FILE, content)
+
+    pipeline.run('rebulk', chunk=VEO_CHUNK, position=(1, 1))
+
+    assert football_app.db.statements == [] and pipeline.result['status'] == 'failed'
+    assert VEO_FILE in pipeline.result['reason']
+
+
+def test_veo_actions_failed_chunk_prints_its_reason(football_app, monkeypatch):
+    """Un chunk fallido deja en el resumen una línea con el chunk y el motivo."""
+    pipeline = build_pipeline('VeoGamesActions')
+    stub_veo_game(monkeypatch, VEO_GAME)
+
+    pipeline.run('rebulk', chunk=VEO_CHUNK, position=(1, 1))
+
+    assert pipeline.result['status'] == 'failed'
+    assert pipeline.line == '{}: fallido ({})'.format(VEO_CHUNK, pipeline.result['reason'])
+    assert VEO_FILE in pipeline.line
+
+
 def stub_veo_actions(monkeypatch, actions):
     """Sustituye la lectura de las acciones del partido en la base de datos por `actions`."""
     from mtpy.models import football as models
@@ -336,3 +361,23 @@ def test_veo_events_end_as_failed_before_deleting_anything(football_app, monkeyp
 
     assert football_app.db.statements == [] and pipeline.result['status'] == 'failed'
     assert word in pipeline.result['reason']
+
+
+def test_veo_events_failed_chunk_prints_its_reason(football_app, monkeypatch):
+    """Un chunk de eventos fallido deja en el resumen una línea con el chunk y el motivo."""
+    pipeline = build_pipeline('VeoGamesEvents')
+    stub_veo_game(monkeypatch, VEO_GAME)
+    stub_veo_actions(monkeypatch, pd.DataFrame())
+
+    pipeline.run('rebulk', chunk=VEO_CHUNK, position=(1, 1))
+
+    reason = 'El partido no tiene acciones cargadas: ejecuta antes veo_games_actions para {}'.format(VEO_CHUNK)
+    assert pipeline.result == {'status': 'failed', 'reason': reason}
+    assert pipeline.line == '{}: fallido ({})'.format(VEO_CHUNK, reason)
+
+
+def test_a_veo_chunk_that_did_not_fail_gets_no_failure_line(football_app):
+    """La línea de fallo solo aparece si el chunk falla: con otro resultado el hook no da ninguna."""
+    pipeline = build_pipeline('VeoGamesActions')
+    pipeline.result = {'status': 'done'}
+    assert pipeline.summary(VEO_CHUNK) is None
