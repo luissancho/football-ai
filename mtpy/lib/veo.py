@@ -1,6 +1,8 @@
-"""Constants and CSV reading for the event files exported by Veo."""
+"""Constants, CSV reading and translation into actions and events of the event files exported by Veo."""
+import math
 import re
 
+import numpy as np
 import pandas as pd
 
 PITCH_DIM = (105, 68)
@@ -309,3 +311,445 @@ def build_actions(df: pd.DataFrame, game: dict, teams: dict[int, str]) -> pd.Dat
                    'outcome', 'team_id', 'num', 'dnum', 'assist']:
         actions[column] = actions[column].astype('Int64')
     return actions[ACTION_COLUMNS]
+
+
+# Events: from the actions of a game (rows of ``veo_games_actions``) to the own event model.
+
+RESTARTS = ['throw_in', 'goal_kick', 'free_kick', 'corner_kick', 'kick_off', 'penalty_kick']
+BALL_ACTIONS = ['pass', 'possession', 'interception', 'dribble', 'shot', 'loose', 'save']
+STOPPAGES = ['out_of_play', 'foul', 'goal', *RESTARTS]
+RECEPTION_WINDOW_S = GROUP_TOLERANCE_MS / 1000
+TIME_EPSILON_S = 1e-6
+
+PASS_EVENTS = {'throw_in': 'throwin', 'goal_kick': 'goal_kick', 'free_kick': 'free_kick_pass',
+               'corner_kick': 'corner_pass'}
+SUB_ORDER = ['pickup', 'duel', 'pass', 'shot', 'interception', 'foul']
+BUILDER_COLUMNS = ['action_id', 'tuple_id', 'event_type', 'event', 'success', 'outcome', 'dnum', 'dx', 'dy']
+ACTION_TEXT_COLUMNS = ['veo_id', 'team', 'player', 'action', 'position', 'shot_outcome']
+EVENT_TEXT_COLUMNS = ['team', 'player', 'action', 'event_type', 'event', 'outcome', 'position']
+EVENT_INTEGER_COLUMNS = ['competition_id', 'day', 'game_id', 'event_id', 'sub_id', 'action_id', 'tuple_id', 'split',
+                         'minute', 'second', 'success', 'team_id', 'num', 'dnum']
+
+
+def _within(delta: float, limit: float) -> bool:
+    """Tell whether a time difference is at most ``limit`` seconds, ignoring float rounding.
+
+    Parameters
+    ----------
+    delta : float
+        Time difference in seconds; ``NaN`` is never within.
+    limit : float
+        Tolerance in seconds.
+
+    Returns
+    -------
+    bool
+        ``True`` if ``delta <= limit``.
+    """
+    return bool(delta <= limit + TIME_EPSILON_S)
+
+
+def _prepare_rows(actions: pd.DataFrame) -> pd.DataFrame:
+    """Normalise the actions of one game into the ``rows`` every event builder receives.
+
+    Parameters
+    ----------
+    actions : pd.DataFrame
+        Actions with ``ACTION_COLUMNS``, as ``build_actions`` returns them or as they are read from the table:
+        integer columns may be nullable ``Int64`` or floats with ``NaN``, and the index does not matter.
+
+    Returns
+    -------
+    pd.DataFrame
+        Copy sorted by ``action_id`` with a fresh ``0..n-1`` index. Every column except ``ACTION_TEXT_COLUMNS``
+        is ``float64`` with ``NaN`` for missing values (so ``team_id``, ``num`` or ``event_id`` compare as floats);
+        text columns are left as they are.
+    """
+    rows = actions.copy()
+    for column in rows.columns:
+        if column not in ACTION_TEXT_COLUMNS:
+            rows[column] = pd.to_numeric(rows[column], errors='coerce').astype('float64')
+    return rows.sort_values('action_id', kind='stable').reset_index(drop=True)
+
+
+def _ball_after(rows: pd.DataFrame, action_id: int) -> tuple[float, str | None]:
+    """Find which team has the ball after an action.
+
+    Walks the rows of the same ``split`` with a greater ``action_id``. The first one whose action is in
+    ``BALL_ACTIONS`` decides: its ``team_id`` if it comes ``NEXT_WINDOW_S`` or less after the action, else ``NaN``.
+    A row in ``STOPPAGES`` (``out_of_play``, ``foul``, ``goal`` or a restart) found before it ends the search with
+    ``NaN``. Rows of any other action are skipped.
+
+    Parameters
+    ----------
+    rows : pd.DataFrame
+        Actions of the game as builders receive them (see ``_prepare_rows``).
+    action_id : int
+        Action from which to look forward.
+
+    Returns
+    -------
+    tuple[float, str | None]
+        The ``team_id`` that has the ball (a float, or ``NaN`` when it cannot be known) and the action of the row
+        that ended the search (``'out_of_play'``, ``'foul'``, ``'goal'`` or a restart), or ``None`` when no
+        stoppage ended it.
+    """
+    origin = rows[rows['action_id'] == action_id].iloc[0]
+    later = rows[(rows['split'] == origin['split']) & (rows['action_id'] > action_id)]
+    for row in later.itertuples(index=False):
+        if row.action in BALL_ACTIONS:
+            team = row.team_id if _within(row.tsec - origin['tsec'], NEXT_WINDOW_S) else math.nan
+            return team, None
+        if row.action in STOPPAGES:
+            return math.nan, row.action
+    return math.nan, None
+
+
+def _restarts(rows: pd.DataFrame) -> pd.Series:
+    """Match each restart with the ``pass`` or ``shot`` it qualifies.
+
+    A restart qualifies the ``pass`` or ``shot`` of its team in its own ``event_id`` (the closest in time if there
+    are several). A lone restart, without such a row, qualifies the first later ``pass`` of its team (``pass`` or
+    ``shot`` for a ``free_kick``) in the same ``split``, if it comes ``RESTART_WINDOW_S`` or less after it;
+    otherwise it qualifies nothing. A row gets at most one restart: the closest in time.
+
+    Parameters
+    ----------
+    rows : pd.DataFrame
+        Actions of the game as builders receive them (see ``_prepare_rows``).
+
+    Returns
+    -------
+    pd.Series
+        Restart action (e.g. ``'throw_in'``) indexed by the integer ``action_id`` of the ``pass`` or ``shot`` row it
+        qualifies; rows without a restart are absent, so look them up with ``.get(action_id)``.
+    """
+    best = {}
+    kicks = rows[rows['action'].isin(['pass', 'shot'])]
+    for restart in rows[rows['action'].isin(RESTARTS)].itertuples(index=False):
+        mates = kicks[kicks['team_id'] == restart.team_id]
+        together = mates[mates['event_id'] == restart.event_id]
+        if together.empty:
+            kinds = ['pass', 'shot'] if restart.action == 'free_kick' else ['pass']
+            later = mates[(mates['split'] == restart.split) & (mates['action_id'] > restart.action_id)
+                          & mates['action'].isin(kinds)]
+            if later.empty or not _within(later['tsec'].iloc[0] - restart.tsec, RESTART_WINDOW_S):
+                continue
+            target = later.iloc[0]
+        else:
+            target = together.loc[(together['tsec'] - restart.tsec).abs().idxmin()]
+        distance = abs(target['tsec'] - restart.tsec)
+        key = int(target['action_id'])
+        if key not in best or distance < best[key][0]:
+            best[key] = (distance, restart.action)
+    index = pd.Index(list(best), dtype='int64', name='action_id')
+    return pd.Series([action for _, action in best.values()], index=index, dtype='object')
+
+
+def _assists(rows: pd.DataFrame) -> set[int]:
+    """Find the passes that are the assist of a goal.
+
+    For each ``goal`` row with ``assist``, the last completed ``pass`` of its team before the goal whose ``num`` is
+    that ``assist``.
+
+    Parameters
+    ----------
+    rows : pd.DataFrame
+        Actions of the game as builders receive them (see ``_prepare_rows``).
+
+    Returns
+    -------
+    set[int]
+        ``action_id`` of the assisting passes.
+    """
+    completed = rows[(rows['action'] == 'pass') & (rows['outcome'] == 1)]
+    found = set()
+    for goal in rows[(rows['action'] == 'goal') & rows['assist'].notna()].itertuples(index=False):
+        candidates = completed[(completed['team_id'] == goal.team_id) & (completed['action_id'] < goal.action_id)
+                               & (completed['num'] == goal.assist)]
+        if not candidates.empty:
+            found.add(int(candidates['action_id'].iloc[-1]))
+    return found
+
+
+def _at_reception(rows: pd.DataFrame, passed: tuple, action: str, same_team: bool) -> bool:
+    """Tell whether the receiver of a pass appears in an ``action`` row at the moment of the reception.
+
+    Parameters
+    ----------
+    rows : pd.DataFrame
+        Actions of the game as builders receive them (see ``_prepare_rows``).
+    passed : tuple
+        The ``pass`` row (a named tuple from ``itertuples``).
+    action : str
+        Action to look for, e.g. ``'interception'`` or ``'foul_target'``.
+    same_team : bool
+        Look in the passer's team (``True``) or in the other team (``False``).
+
+    Returns
+    -------
+    bool
+        ``True`` if a row of that action and team with ``num == dnum`` lies ``RECEPTION_WINDOW_S`` or less from
+        ``dtsec``; ``False`` without ``dnum`` or ``dtsec``.
+    """
+    if pd.isna(passed.dnum) or pd.isna(passed.dtsec):
+        return False
+    if same_team:
+        team = rows['team_id'] == passed.team_id
+    else:
+        team = rows['team_id'].notna() & (rows['team_id'] != passed.team_id)
+    found = rows[team & (rows['action'] == action) & (rows['num'] == passed.dnum)]
+    return bool(((found['tsec'] - passed.dtsec).abs() <= RECEPTION_WINDOW_S + TIME_EPSILON_S).any())
+
+
+def _receiver_shoots(rows: pd.DataFrame, passed: tuple) -> bool:
+    """Tell whether the next action of the receiver of a pass is a shot.
+
+    Parameters
+    ----------
+    rows : pd.DataFrame
+        Actions of the game as builders receive them (see ``_prepare_rows``).
+    passed : tuple
+        The ``pass`` row (a named tuple from ``itertuples``).
+
+    Returns
+    -------
+    bool
+        ``True`` if the first later row of the receiver (same team and ``split``, ``num == dnum``,
+        ``tsec >= dtsec``) that is not a ``possession`` is a ``shot`` within ``NEXT_WINDOW_S`` of ``dtsec``.
+    """
+    if pd.isna(passed.dnum) or pd.isna(passed.dtsec):
+        return False
+    receiver = rows[(rows['team_id'] == passed.team_id) & (rows['num'] == passed.dnum)
+                    & (rows['split'] == passed.split) & (rows['action_id'] > passed.action_id)
+                    & (rows['tsec'] >= passed.dtsec - TIME_EPSILON_S) & (rows['action'] != 'possession')]
+    if receiver.empty:
+        return False
+    first = receiver.iloc[0]
+    return first['action'] == 'shot' and _within(first['tsec'] - passed.dtsec, NEXT_WINDOW_S)
+
+
+def _goes_out(rows: pd.DataFrame, passed: tuple) -> bool:
+    """Tell whether the ball goes out after a row: the next row of the same ``split`` and another ``event_id``.
+
+    Parameters
+    ----------
+    rows : pd.DataFrame
+        Actions of the game as builders receive them (see ``_prepare_rows``).
+    passed : tuple
+        The row (a named tuple from ``itertuples``).
+
+    Returns
+    -------
+    bool
+        ``True`` if that next row is ``out_of_play``.
+    """
+    later = rows[(rows['split'] == passed.split) & (rows['action_id'] > passed.action_id)
+                 & (rows['event_id'] != passed.event_id)]
+    return not later.empty and later['action'].iloc[0] == 'out_of_play'
+
+
+def _next_spot(rows: pd.DataFrame, passed: tuple) -> tuple[float, float]:
+    """Find where the ball is next seen after a pass, in the passer's frame.
+
+    Parameters
+    ----------
+    rows : pd.DataFrame
+        Actions of the game as builders receive them (see ``_prepare_rows``).
+    passed : tuple
+        The ``pass`` row (a named tuple from ``itertuples``).
+
+    Returns
+    -------
+    tuple[float, float]
+        ``cx`` and ``cy`` of the next row of the same ``split`` with ``cx``, turned (``105 - cx``, ``68 - cy``) if
+        it belongs to the other team; ``NaN`` if there is none.
+    """
+    later = rows[(rows['split'] == passed.split) & (rows['action_id'] > passed.action_id) & rows['cx'].notna()]
+    if later.empty:
+        return math.nan, math.nan
+    spot = later.iloc[0]
+    if pd.notna(spot['team_id']) and spot['team_id'] != passed.team_id:
+        length, width = PITCH_DIM
+        return round(length - spot['cx'], 2), round(width - spot['cy'], 2)
+    return spot['cx'], spot['cy']
+
+
+def _pass_outcome(rows: pd.DataFrame, passed: tuple, assists: set[int]) -> str | None:
+    """Give the outcome of a ``pass`` event.
+
+    Completed (Veo ``outcome`` 1): ``goal`` if it is an assist, ``shot`` if the receiver shoots next, ``foul`` if
+    the receiver is fouled at the reception, else ``completed``. Failed (``outcome`` 0): ``out`` if the ball goes
+    out next, ``interception`` if a rival intercepts it at the reception, ``loss`` if it has a receiver and no such
+    interception, else ``None``. Without a Veo ``outcome``: ``None``.
+
+    Parameters
+    ----------
+    rows : pd.DataFrame
+        Actions of the game as builders receive them (see ``_prepare_rows``).
+    passed : tuple
+        The ``pass`` row (a named tuple from ``itertuples``).
+    assists : set[int]
+        ``action_id`` of the assisting passes, from ``_assists``.
+
+    Returns
+    -------
+    str | None
+        The outcome, or ``None`` when it cannot be known.
+    """
+    if passed.outcome == 1:
+        if int(passed.action_id) in assists:
+            return 'goal'
+        if _receiver_shoots(rows, passed):
+            return 'shot'
+        if _at_reception(rows, passed, 'foul_target', same_team=True):
+            return 'foul'
+        return 'completed'
+    if passed.outcome == 0:
+        if _goes_out(rows, passed):
+            return 'out'
+        if pd.notna(passed.dnum):
+            return 'interception' if _at_reception(rows, passed, 'interception', same_team=False) else 'loss'
+    return None
+
+
+def _passes(rows: pd.DataFrame) -> pd.DataFrame:
+    """Build one event per ``pass`` row.
+
+    The event is ``pass`` / ``pass``, or the subtype of the restart that ``_restarts`` gives it (``PASS_EVENTS``;
+    ``kick_off`` and ``penalty_kick`` keep ``pass``). ``success`` is Veo's ``outcome`` and the outcome comes from
+    ``_pass_outcome``. A pass with an ``interception`` row of the same player (team and ``num``) in its
+    ``event_id`` is instead one ``interception`` / ``interception_pass`` event, with the pass's ``success`` and
+    destination and outcome ``recovery`` if completed, else ``out`` or ``loss``; the ``interception`` row itself
+    must not produce another event. The destination is the receiver (``dnum``, ``dx``, ``dy``); without
+    ``dx``, it is where the ball is next seen (``_next_spot``) and ``dnum`` stays as Veo gives it.
+
+    Parameters
+    ----------
+    rows : pd.DataFrame
+        Actions of the game as builders receive them (see ``_prepare_rows``).
+
+    Returns
+    -------
+    pd.DataFrame
+        Columns ``BUILDER_COLUMNS``, one row per ``pass`` row, with ``tuple_id`` equal to ``action_id``.
+    """
+    restarts = _restarts(rows)
+    assists = _assists(rows)
+    interceptions = rows[(rows['action'] == 'interception') & rows['num'].notna()]
+    records = []
+    for passed in rows[rows['action'] == 'pass'].itertuples(index=False):
+        dx, dy = (passed.dx, passed.dy) if pd.notna(passed.dx) else _next_spot(rows, passed)
+        record = {
+            'action_id': passed.action_id, 'tuple_id': passed.action_id, 'event_type': 'pass',
+            'event': PASS_EVENTS.get(restarts.get(passed.action_id), 'pass'), 'success': passed.outcome,
+            'outcome': _pass_outcome(rows, passed, assists), 'dnum': passed.dnum, 'dx': dx, 'dy': dy,
+        }
+        intercepted = interceptions[(interceptions['event_id'] == passed.event_id)
+                                    & (interceptions['team_id'] == passed.team_id)
+                                    & (interceptions['num'] == passed.num)]
+        if not intercepted.empty:
+            if passed.outcome == 1:
+                outcome = 'recovery'
+            else:
+                outcome = 'out' if _goes_out(rows, passed) else 'loss'
+            record.update(event_type='interception', event='interception_pass', outcome=outcome)
+        records.append(record)
+    return pd.DataFrame(records, columns=BUILDER_COLUMNS)
+
+
+# The builders, called in this order by ``build_events``; a new one is defined above and appended here.
+BUILDERS = [_passes]
+
+
+def _typed_events(events: pd.DataFrame) -> pd.DataFrame:
+    """Order the columns as ``EVENT_COLUMNS`` and give them the table's types.
+
+    Parameters
+    ----------
+    events : pd.DataFrame
+        Events with (at least) the columns of ``EVENT_COLUMNS``; missing ones are added empty.
+
+    Returns
+    -------
+    pd.DataFrame
+        ``EVENT_INTEGER_COLUMNS`` as nullable ``Int64``, ``EVENT_TEXT_COLUMNS`` untouched, the rest ``float64``.
+    """
+    events = events.reindex(columns=EVENT_COLUMNS)
+    for column in EVENT_COLUMNS:
+        if column in EVENT_TEXT_COLUMNS:
+            continue
+        values = pd.to_numeric(events[column], errors='coerce').astype('float64')
+        events[column] = values.astype('Int64') if column in EVENT_INTEGER_COLUMNS else values
+    return events
+
+
+def _finish(events: pd.DataFrame, rows: pd.DataFrame) -> pd.DataFrame:
+    """Complete the events the builders return and give them the shape of ``veo_games_events``.
+
+    Each event takes from its action (joined by ``action_id``) the keys, ``event_id``, team, player, time,
+    ``action``, ``position``, ``num``, ``cx`` and ``cy``. An empty ``dx`` or ``dy`` becomes ``cx`` or ``cy`` (the
+    destination is the origin). ``dst`` is the distance from origin to destination with one decimal and ``dadv``
+    is ``dx - cx``. ``sub_id`` numbers the events of each ``event_id`` by ``event_type`` in ``SUB_ORDER``, then the
+    main row of a tuple (``action_id == tuple_id``) first, then by ``action_id``.
+
+    Parameters
+    ----------
+    events : pd.DataFrame
+        Rows with ``BUILDER_COLUMNS``, as builders return them (several builders' output put together).
+    rows : pd.DataFrame
+        Actions of the game as builders receive them (see ``_prepare_rows``).
+
+    Returns
+    -------
+    pd.DataFrame
+        Columns ``EVENT_COLUMNS`` typed by ``_typed_events``, sorted by ``event_id`` and ``sub_id``, index ``0..n-1``.
+    """
+    data = events[BUILDER_COLUMNS].copy()
+    for column in ['action_id', 'tuple_id', 'success', 'dnum', 'dx', 'dy']:
+        data[column] = pd.to_numeric(data[column], errors='coerce').astype('float64')
+    inherited = [column for column in EVENT_COLUMNS if column in ACTION_COLUMNS and column not in BUILDER_COLUMNS]
+    data = data.merge(rows[['action_id', *inherited]], on='action_id', how='left', validate='many_to_one')
+
+    data['dx'] = data['dx'].fillna(data['cx'])
+    data['dy'] = data['dy'].fillna(data['cy'])
+    data['dst'] = np.hypot(data['dx'] - data['cx'], data['dy'] - data['cy']).round(1)
+    data['dadv'] = (data['dx'] - data['cx']).round(2)
+
+    rank = data['event_type'].map({name: i for i, name in enumerate(SUB_ORDER)}).astype('float64')
+    data['_rank'] = rank.fillna(len(SUB_ORDER))
+    data['_partner'] = data['action_id'] != data['tuple_id']
+    data = data.sort_values(['event_id', '_rank', '_partner', 'action_id'], kind='stable').reset_index(drop=True)
+    data['sub_id'] = data.groupby('event_id').cumcount() + 1
+    return _typed_events(data)
+
+
+def build_events(actions: pd.DataFrame) -> pd.DataFrame:
+    """Translate the actions of one game into the events of ``veo_games_events``.
+
+    Every function of ``BUILDERS`` is called in order with the normalised rows (``_prepare_rows``) and returns
+    ``BUILDER_COLUMNS``: one row per event, with ``action_id`` (the action it comes from), ``tuple_id``,
+    ``event_type``, ``event``, ``success``, ``outcome``, ``dnum``, ``dx`` and ``dy``, or no rows. ``_finish``
+    completes what they return together.
+
+    Parameters
+    ----------
+    actions : pd.DataFrame
+        Actions of one game with ``ACTION_COLUMNS``, as ``build_actions`` returns them or as they are read from
+        ``veo_games_actions`` (integer columns ``Int64`` or float, any index).
+
+    Returns
+    -------
+    pd.DataFrame
+        Columns ``EVENT_COLUMNS`` sorted by ``event_id`` and ``sub_id``; an empty frame with those columns when
+        there are no actions or no events.
+    """
+    if actions.empty:
+        return _typed_events(pd.DataFrame(columns=EVENT_COLUMNS))
+    rows = _prepare_rows(actions)
+    records = []
+    for builder in BUILDERS:
+        records.extend(builder(rows).to_dict('records'))
+    if not records:
+        return _typed_events(pd.DataFrame(columns=EVENT_COLUMNS))
+    return _finish(pd.DataFrame(records, columns=BUILDER_COLUMNS), rows)
