@@ -120,3 +120,74 @@ def parse_source(raw: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
     extra = [column for column in raw.columns if column not in SOURCE_COLUMNS]
     df = raw[list(SOURCE_COLUMNS)].rename(columns=SOURCE_COLUMNS).reset_index(drop=True)
     return df, extra
+
+
+def get_attack_directions(df: pd.DataFrame) -> dict[int, int]:
+    """Decide, per period, which goal ``Own`` attacks, voting with the rows next to the goal lines.
+
+    Goal kicks and saves happen next to the goal of the team that makes them, and shots next to the rival's.
+    Every row with an ``x`` other than 0.5 votes; the sign of the sum of the votes is the direction.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Frame returned by ``parse_source``.
+
+    Returns
+    -------
+    dict[int, int]
+        For each ``period_id``, ``1`` if ``Own`` attacks towards ``x = 1`` and ``-1`` if it attacks towards ``x = 0``.
+
+    Raises
+    ------
+    VeoError
+        If a period has no votes or a tied sum, or if the file has two periods with the same direction.
+    """
+    valid = df['x'].notna() & (df['x'] != 0.5)
+    own_sign = df['team'].map({'Own': 1, 'Opponent': -1})
+    near_own_goal = df['event_type'].isin(['FootballGoalKick', 'save'])
+    near_rival_goal = df['event_type'] == 'FootballShot'
+    toward_right = (df['x'] < 0.5).map({True: 1, False: -1})
+    shot_toward_right = (df['x'] > 0.5).map({True: 1, False: -1})
+
+    votes = pd.Series(0, index=df.index, dtype=int)
+    votes[near_own_goal & valid] = toward_right
+    votes[near_rival_goal & valid] = shot_toward_right
+    votes = votes * own_sign.fillna(0).astype(int)
+
+    directions = {}
+    for period in sorted(df['period_id'].dropna().unique()):
+        total = int(votes[df['period_id'] == period].sum())
+        if total == 0:
+            raise VeoError(
+                f'No se puede decidir el sentido del ataque del periodo {int(period)}: '
+                'no hay filas junto a las líneas de fondo o sus votos empatan'
+            )
+        directions[int(period)] = 1 if total > 0 else -1
+    if len(directions) == 2 and len(set(directions.values())) == 1:
+        raise VeoError(
+            'No se puede decidir el sentido del ataque: los dos periodos salen en el mismo sentido '
+            'y los equipos deberían cambiar de campo en el descanso'
+        )
+    return directions
+
+
+def convert_coords(x: pd.Series, z: pd.Series, forward: pd.Series) -> tuple[pd.Series, pd.Series]:
+    """Scale Veo coordinates to a 105x68 pitch seen from the attacking team (towards ``cx = 105``).
+
+    Parameters
+    ----------
+    x, z : pd.Series
+        Veo coordinates, absolute and normalised (about 0 to 1).
+    forward : pd.Series
+        Boolean, true on the rows whose team attacks towards ``x = 1``; the others are turned 180 degrees.
+
+    Returns
+    -------
+    tuple[pd.Series, pd.Series]
+        ``cx`` and ``cy`` rounded to two decimals. Values outside the pitch are kept, and missing values stay missing.
+    """
+    length, width = PITCH_DIM
+    cx = (x * length).where(forward, (1 - x) * length)
+    cy = (z * width).where(forward, (1 - z) * width)
+    return cx.round(2), cy.round(2)
