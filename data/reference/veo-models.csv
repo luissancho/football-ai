@@ -1,0 +1,56 @@
+model,pos,source,name,section,aggr,sign,level,lang_en,lang_es
+Actions,1,pass,pass,pass,sum,pos,1,Pass,Pase
+Actions,2,possession,possession,pickup,sum,pos,1,Possession,Posesión
+Actions,3,duel,duel,duel,sum,pos,1,Duel,Disputa
+Actions,4,FootballOutOfPlay,out_of_play,,sum,pos,1,Out of play,Balón fuera
+Actions,5,FootballThrowIn,throw_in,,sum,pos,1,Throw-in,Saque de banda
+Actions,6,interception,interception,interception,sum,pos,1,Interception,Intercepción
+Actions,7,tackle,tackle,duel,sum,pos,1,Tackle,Entrada
+Actions,8,FootballTackleTarget,tackle_target,duel,sum,pos,1,Tackle target,Entrada recibida
+Actions,9,dribble_target,dribble_target,duel,sum,pos,1,Dribble target,Regate recibido
+Actions,10,FootballFoul,foul,foul,sum,neg,1,Foul,Falta
+Actions,11,dribble,dribble,duel,sum,pos,1,Dribble,Regate
+Actions,12,FootballGoalKick,goal_kick,,sum,pos,1,Goal kick,Saque de puerta
+Actions,13,foul_target,foul_target,,sum,pos,1,Foul target,Falta recibida
+Actions,14,FootballFreeKick,free_kick,,sum,pos,1,Free kick,Tiro libre
+Actions,15,FootballShot,shot,shot,sum,pos,1,Shot,Tiro
+Actions,16,loose,loose,pickup,sum,pos,1,Loose ball,Balón suelto
+Actions,17,save,save,pickup,sum,pos,1,Save,Parada
+Actions,18,FootballKickOff,kick_off,,sum,pos,1,Kick-off,Saque de centro
+Actions,19,FootballCornerKick,corner_kick,,sum,pos,1,Corner kick,Saque de esquina
+Actions,20,FootballGoal,goal,shot,sum,pos,1,Goal,Gol
+Actions,21,FootballPenaltyKick,penalty_kick,,sum,pos,1,Penalty kick,Penalti
+EventTypes,1,,pass,,sum,pos,1,Pass,Pase
+EventTypes,2,,shot,,sum,pos,1,Shot,Tiro
+EventTypes,3,,foul,,sum,neg,1,Foul,Falta
+EventTypes,4,,duel,,sum,pos,1,Duel,Disputa
+EventTypes,5,,interception,,sum,pos,1,Interception,Intercepción
+EventTypes,6,,pickup,,sum,pos,1,Ball pickup,Recuperación de balón
+Events,1,,pass,pass,sum,pos,1,Pass,Pase
+Events,2,,throwin,pass,sum,pos,1,Throw-in,Saque de banda
+Events,3,,goal_kick,pass,sum,pos,1,Goal kick,Saque de puerta
+Events,4,,free_kick_pass,pass,sum,pos,1,Free kick pass,Pase de tiro libre
+Events,5,,corner_pass,pass,sum,pos,1,Corner pass,Pase de esquina
+Events,6,,shot,shot,sum,pos,1,Shot,Tiro
+Events,7,,free_kick_shot,shot,sum,pos,1,Free kick shot,Tiro libre
+Events,8,,penalty_shot,shot,sum,pos,1,Penalty shot,Penalti
+Events,9,,foul,foul,sum,neg,1,Foul,Falta
+Events,10,,penalty,foul,sum,neg,1,Penalty conceded,Penalti cometido
+Events,11,,duel,duel,sum,pos,1,Duel,Disputa
+Events,12,,tackle,duel,sum,pos,1,Tackle,Entrada
+Events,13,,dribble,duel,sum,pos,1,Dribble,Regate
+Events,14,,interception,interception,sum,pos,1,Interception,Intercepción
+Events,15,,interception_pass,interception,sum,pos,1,Pass after interception,Pase tras intercepción
+Events,16,,pickup,pickup,sum,pos,1,Ball pickup,Recuperación de balón
+Outcomes,1,,completed,,sum,pos,1,Completed,Completado
+Outcomes,2,,loss,,sum,neg,1,Loss,Pérdida
+Outcomes,3,,interception,,sum,pos,1,Intercepted,Interceptado
+Outcomes,4,,out,,sum,neg,1,Out of play,Fuera de banda o de línea de fondo
+Outcomes,5,,foul,,sum,neg,1,Foul,Falta
+Outcomes,6,,shot,,sum,pos,1,Shot,Tiro
+Outcomes,7,,goal,,sum,pos,1,Goal,Gol
+Outcomes,8,,recovery,,sum,pos,1,Recovery,Recuperación
+Outcomes,9,,posession,,sum,pos,1,Possession,Posesión
+Outcomes,10,,saved,,sum,pos,1,Saved,Parado
+Outcomes,11,,wide,,sum,neg,1,Wide,Desviado
+Outcomes,12,,penalty,,sum,neg,1,Penalty,Penalti

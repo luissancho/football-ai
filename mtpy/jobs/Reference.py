@@ -7,7 +7,8 @@ from ..models import football as models
 
 class Reference(Job):
     """
-    Load the reference data of a season (competition, teams, links and games) from ``data/reference``.
+    Load the reference data of a season (competition, teams, links and games) from ``data/reference``, and the
+    labels of Veo's vocabulary from ``data/reference/veo-models.csv`` when that file exists.
 
     Without ``apply`` it only shows the plan of missing rows; with it, it writes them.
     """
@@ -90,8 +91,13 @@ class Reference(Job):
         for line in reference.describe_plan(plan):
             self.show(line)
 
+        labels = reference.read_veo_models(self.app.data)
+        if labels is not None:
+            labels = reference.plan_veo_models(labels, models.VeoModels().get_results(formatted=True))
+            self.show(f'Etiquetas de Veo nuevas o cambiadas: {len(labels)}')
+
         names = ('competitions', 'teams', 'competitions_teams', 'teams_games')
-        if all(len(plan[name]) == 0 for name in names):
+        if all(len(plan[name]) == 0 for name in names) and (labels is None or labels.empty):
             if apply:
                 self.reset_sequences()
             self.show('No hay nada que escribir')
@@ -112,6 +118,8 @@ class Reference(Job):
                           'ON CONFLICT DO NOTHING')
         if len(plan['teams_games']) > 0:
             self.write_frame(models.TeamsGames(), plan['teams_games'])
+        if labels is not None and not labels.empty:
+            self.write_frame(models.VeoModels(), labels)
 
         self.reset_sequences()
 

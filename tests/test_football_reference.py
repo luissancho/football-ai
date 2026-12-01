@@ -1,4 +1,5 @@
 import os
+import shutil
 import types
 
 import pandas as pd
@@ -289,3 +290,116 @@ def test_reference_adds_a_missing_team_in_order(reference_app):
     assert "VALUES ('41', 'CD Bezana', 'BEZ'," in teams
     assert links.startswith('INSERT INTO football.competitions_teams ') and '(1, 40), (1, 41)' in links
     assert games.startswith('INSERT INTO football.teams_games ') and "'41'" in games
+
+
+VEO_FILE = os.path.join(ROOT, 'data', 'reference', 'veo-models.csv')
+VEO_ROW = {'model': 'Outcomes', 'pos': '1', 'source': '', 'name': 'completed', 'section': '', 'aggr': 'sum',
+           'sign': 'pos', 'level': '1', 'lang_en': 'Completed', 'lang_es': 'Completado'}
+
+
+def write_veo_models(root, rows=None):
+    """Escribe `reference/veo-models.csv` en `root` con `rows` (una lista de dicts) y devuelve su `FileSystem`."""
+    folder = os.path.join(str(root), 'reference')
+    os.makedirs(folder, exist_ok=True)
+    frame = pd.DataFrame(rows if rows is not None else [VEO_ROW])
+    frame.to_csv(os.path.join(folder, 'veo-models.csv'), index=False)
+    return FileSystem(str(root))
+
+
+def test_veo_models_file_names_the_whole_vocabulary(fresh_app):
+    """El fichero versionado se lee sin error y nombra las acciones de Veo y las listas del vocabulario."""
+    from mtpy.lib import veo
+    rows = reference.read_veo_models(FileSystem(os.path.join(ROOT, 'data')))
+    names = {model: group['name'].tolist() for model, group in rows.groupby('model', sort=False)}
+    assert names['Actions'] == veo.KNOWN_ACTIONS
+    assert names['EventTypes'] == ['pass', 'shot', 'foul', 'duel', 'interception', 'pickup']
+    assert names['Events'] == ['pass', 'throwin', 'goal_kick', 'free_kick_pass', 'corner_pass', 'shot',
+                               'free_kick_shot', 'penalty_shot', 'foul', 'penalty', 'duel', 'tackle', 'dribble',
+                               'interception', 'interception_pass', 'pickup']
+    assert names['Outcomes'] == ['completed', 'loss', 'interception', 'out', 'foul', 'shot', 'goal', 'recovery',
+                                 'posession', 'saved', 'wide', 'penalty']
+    assert list(rows.columns) == reference.VEO_MODELS_COLUMNS
+    assert rows.loc[rows['name'].isin(['foul', 'penalty', 'loss', 'out', 'wide']), 'sign'].eq('neg').all()
+
+
+def test_a_missing_veo_models_file_reads_as_none(fresh_app, tmp_path):
+    """Sin `veo-models.csv` la lectura da `None` y no es un error."""
+    assert reference.read_veo_models(FileSystem(str(tmp_path))) is None
+
+
+@pytest.mark.parametrize('rows, word', [
+    ([{k: v for k, v in VEO_ROW.items() if k != 'lang_es'}], 'lang_es'),
+    ([VEO_ROW, {**VEO_ROW, 'name': 'loss'}], 'fila 3'),
+    ([{**VEO_ROW, 'name': ''}], 'fila 2'),
+    ([{**VEO_ROW, 'pos': 'uno'}], 'uno'),
+])
+def test_veo_models_that_break_the_format_are_rejected(fresh_app, tmp_path, rows, word):
+    """Una columna ausente, un `model` + `pos` repetido, un `name` vacío o un `pos` que no es entero se rechazan nombrando la fila."""
+    fs = write_veo_models(tmp_path, rows)
+    with pytest.raises(reference.ReferenceFileError, match=word):
+        reference.read_veo_models(fs)
+
+
+def test_veo_models_plan_has_new_and_changed_rows_only(fresh_app, tmp_path):
+    """Un guardado igual salvo una etiqueta da una fila, y repetirlo con lo escrito da cero."""
+    rows = [VEO_ROW, {**VEO_ROW, 'pos': '2', 'name': 'loss', 'sign': 'neg', 'section': ''}]
+    wanted = reference.read_veo_models(write_veo_models(tmp_path, rows))
+    stored = wanted.copy()
+    stored.loc[1, 'lang_es'] = 'Perdida'
+    stored['pos'] = stored['pos'].astype(float)
+    plan = reference.plan_veo_models(wanted, stored)
+    assert plan['name'].tolist() == ['loss'] and plan['lang_es'].tolist() == ['Completado']
+    assert reference.plan_veo_models(wanted, wanted).empty
+    assert len(reference.plan_veo_models(wanted, wanted.iloc[:0])) == 2
+
+
+@pytest.fixture
+def veo_models_app(reference_app, monkeypatch):
+    """`reference_app` con `veo-models.csv` en `data/` y la tabla `VeoModels` simulada en `reference_app.tables`."""
+    reference_app.tables['VeoModels'] = empty('VeoModels')
+    shutil.copy(VEO_FILE, reference_app.data.get_path('reference/veo-models.csv'))
+    monkeypatch.setattr(models.VeoModels, 'get_results',
+                        lambda self, query=None, formatted=False: reference_app.tables['VeoModels'])
+    return reference_app
+
+
+def test_reference_writes_veo_models_after_the_season(veo_models_app):
+    """Con el fichero en `data/`, `apply` envía competiciones, enlaces, partidos y por último las etiquetas, y el plan las cuenta."""
+    dry = jobs.Reference()
+    dry.dispatch(key='es-2627')
+    assert dry.lines[5] == 'Etiquetas de Veo nuevas o cambiadas: 55' and veo_models_app.db.statements == []
+    job = jobs.Reference()
+    job.dispatch(key='es-2627', apply=True)
+    competitions, links, games, labels = veo_models_app.db.statements
+    assert games.startswith('INSERT INTO football.teams_games ')
+    assert labels.startswith('INSERT INTO football.veo_models (') and 'ON CONFLICT ("model", "pos") DO UPDATE SET' in labels
+    assert veo_models_app.resets == ['football.competitions', 'football.teams', 'football.teams_games']
+
+
+def test_reference_counts_veo_models_as_something_to_write(veo_models_app):
+    """Con la temporada al día y etiquetas por escribir, el job no dice que no hay nada que escribir."""
+    sheet, calendar = read(veo_models_app.data)
+    plan = reference.build_plan(sheet, calendar, *[veo_models_app.tables[name] for name in
+                                                   ('Competitions', 'Teams', 'CompetitionsTeams', 'TeamsGames')])
+    veo_models_app.tables.update(Competitions=plan['competitions'], CompetitionsTeams=plan['competitions_teams'],
+                                 TeamsGames=plan['teams_games'])
+    job = jobs.Reference()
+    job.dispatch(key='es-2627', apply=True)
+    assert len(veo_models_app.db.statements) == 1 and veo_models_app.db.statements[0].startswith(
+        'INSERT INTO football.veo_models')
+    veo_models_app.tables['VeoModels'] = reference.read_veo_models(veo_models_app.data)
+    veo_models_app.db.statements.clear()
+    again = jobs.Reference()
+    again.dispatch(key='es-2627', apply=True)
+    assert veo_models_app.db.statements == [] and again.lines[-1] == 'No hay nada que escribir'
+
+
+def test_reference_without_veo_models_file_does_not_read_the_table(reference_app, monkeypatch):
+    """Sin `veo-models.csv` el job no lee `veo_models`, no añade la línea de etiquetas y funciona como antes."""
+    def fail(self, query=None, formatted=False):
+        raise AssertionError('veo_models no debe leerse')
+
+    monkeypatch.setattr(models.VeoModels, 'get_results', fail)
+    job = jobs.Reference()
+    job.dispatch(key='es-2627', apply=True)
+    assert not any('Etiquetas' in line for line in job.lines) and len(reference_app.db.statements) == 3

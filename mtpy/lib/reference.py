@@ -21,6 +21,8 @@ TAB_PATTERN = re.compile(r'^([0-9])-([0-9])$')
 CODE_PATTERN = re.compile(r'^[A-Z]{3}$')
 DATE_PATTERN = re.compile(r'^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
 CHANGE_COLUMNS = ['date', 'loc', 'team_rival_id', 'score_team', 'score_rival', 'result']
+VEO_MODELS_FILE = 'reference/veo-models.csv'
+VEO_MODELS_COLUMNS = list(models.VeoModels.meta)
 
 
 class ReferenceFileError(ValueError):
@@ -224,6 +226,103 @@ def parse_calendar(frame: pd.DataFrame, file_name: str, tournament: str, season:
     result['score_rival'] = result['score_rival'].astype('Int64')
 
     return result
+
+
+def read_veo_models(fs: FileSystem) -> Optional[pd.DataFrame]:
+    """
+    Read the labels of Veo's vocabulary from ``reference/veo-models.csv``.
+
+    Parameters
+    ----------
+    fs : FileSystem
+        File system holding the ``reference/`` folder.
+
+    Returns
+    -------
+    Optional[pd.DataFrame]
+        One row per model and position, with the columns of ``VEO_MODELS_COLUMNS``; empty cells are missing
+        values and ``pos`` and ``level`` are integers. ``None`` if the file does not exist.
+
+    Raises
+    ------
+    ReferenceFileError
+        If a column is missing, a ``pos`` is not an integer, a ``name`` is empty or a ``model`` and ``pos``
+        pair is repeated; the message names the row (the line of the file).
+    """
+    if not fs.exists(VEO_MODELS_FILE):
+        return None
+
+    frame = pd.read_csv(fs.get_path(VEO_MODELS_FILE), dtype=str, keep_default_na=False, encoding='utf-8-sig')
+    missing = [column for column in VEO_MODELS_COLUMNS if column not in frame.columns]
+    if missing:
+        raise ReferenceFileError(f'A {VEO_MODELS_FILE} le falta la columna {", ".join(missing)}')
+
+    rows: list[dict[str, Any]] = []
+    seen: set[tuple[str, int]] = set()
+    for line, record in enumerate(frame.to_dict('records'), start=2):
+        row = {column: clean(record[column]) or None for column in VEO_MODELS_COLUMNS}
+        if row['model'] is None:
+            raise ReferenceFileError(f'La fila {line} de {VEO_MODELS_FILE} no tiene model')
+        for column in ('pos', 'level'):
+            if row[column] is not None and not re.match(r'^[0-9]+$', row[column]):
+                raise ReferenceFileError(
+                    f'La fila {line} de {VEO_MODELS_FILE} tiene {column} "{row[column]}", que no es un entero')
+        if row['pos'] is None:
+            raise ReferenceFileError(f'La fila {line} de {VEO_MODELS_FILE} no tiene pos')
+        if row['name'] is None:
+            raise ReferenceFileError(f'La fila {line} de {VEO_MODELS_FILE} ({row["model"]} {row["pos"]}) no tiene name')
+        row['pos'] = int(row['pos'])
+        row['level'] = None if row['level'] is None else int(row['level'])
+        if (row['model'], row['pos']) in seen:
+            raise ReferenceFileError(
+                f'La fila {line} de {VEO_MODELS_FILE} repite model {row["model"]} y pos {row["pos"]}')
+        seen.add((row['model'], row['pos']))
+        rows.append(row)
+
+    result = pd.DataFrame(rows, columns=VEO_MODELS_COLUMNS)
+    result['pos'] = result['pos'].astype('int64')
+    result['level'] = result['level'].astype('Int64')
+
+    return result
+
+
+def plan_veo_models(rows: pd.DataFrame, stored: pd.DataFrame) -> pd.DataFrame:
+    """
+    Pick the labels of the file that are not stored yet or differ from what is stored.
+
+    Nothing is ever deleted: a stored label that the file does not have is left alone. Two missing values
+    count as equal.
+
+    Parameters
+    ----------
+    rows : pd.DataFrame
+        The labels of the file, as read by ``read_veo_models``.
+    stored : pd.DataFrame
+        Current content of ``veo_models``.
+
+    Returns
+    -------
+    pd.DataFrame
+        The rows of ``rows`` (in their order) that are new or have any column different.
+    """
+    def normalise(value: Any) -> Any:
+        """Make a cell comparable: missing as None, whole numbers as int."""
+        value = missing_value(value)
+        if isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(value, bool) \
+                and float(value).is_integer():
+            return int(value)
+
+        return value
+
+    saved = {(record['model'], normalise(record['pos'])): [normalise(record[column]) for column in VEO_MODELS_COLUMNS]
+             for record in stored.to_dict('records')}
+    selected = [
+        index for index, record in enumerate(rows.to_dict('records'))
+        if saved.get((record['model'], normalise(record['pos'])))
+        != [normalise(record[column]) for column in VEO_MODELS_COLUMNS]
+    ]
+
+    return rows.iloc[selected].reset_index(drop=True)
 
 
 def clean(value: Any) -> str:
