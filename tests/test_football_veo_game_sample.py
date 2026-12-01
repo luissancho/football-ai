@@ -5,13 +5,10 @@ import pandas as pd
 import pytest
 
 from mtpy.lib import veo, veo_game, wordpress
+from tests.test_football_veo_sample import PATHS as VEO_PATHS
 from tests.veo_samples import GAME, TEAM_NAMES
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-VEO_PATHS = [
-    os.path.join(ROOT, 'files', 'veo', 'es-2627', 'CDL', 'veo-events-es-2627-5-3-12-cdl-a-bez.csv'),
-    os.path.join(ROOT, 'files', 'events', 'veo-L12-bezana-laredo-2026-11-21.csv'),
-]
 EVENT_PATH = os.path.join(ROOT, 'files', 'wordpress', 'event-26903.json')
 TIMELINE_PATH = os.path.join(ROOT, 'files', 'wordpress', 'event-26903-timeline.json')
 # Veo team ids of tests/veo_samples.py (1 Laredo, 2 Bezana) by side of the website (0 home, 1 away).
