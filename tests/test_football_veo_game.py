@@ -16,7 +16,7 @@ def make_events(*rows: dict) -> pd.DataFrame:
 
 def make_players() -> pd.DataFrame:
     """Two players with the same shirt number in different teams."""
-    return pd.DataFrame({'team_id': [1, 2], 'num': [8, 8], 'player_id': [5, 8], 'player': ['Primo', 'Rival'],
+    return pd.DataFrame({'team_id': [1, 2], 'num': [8, 8], 'player_id': [5, 8], 'player': ['Chispa', 'Rival'],
                          'started': [1, 0], 'minutes': [89, 30]})
 
 
@@ -41,30 +41,32 @@ def stub_database(monkeypatch, players, actions, events, labels, calls):
 def test_attach_players_puts_name_and_minutes_by_team_and_number():
     """Cada evento recibe el nombre, si fue titular y los minutos del jugador de su equipo con ese dorsal."""
     events = make_events({'team_id': 1, 'num': 9}, {'team_id': 2, 'num': 9})
-    players = pd.DataFrame({'team_id': [1, 2], 'num': [9, 9], 'player_id': [5, 8], 'player': ['Primo', 'Rival'],
+    players = pd.DataFrame({'team_id': [1, 2], 'num': [9, 9], 'player_id': [5, 8], 'player': ['Chispa', 'Rival'],
                             'started': [1, 0], 'minutes': [89, 30]})
     out = veo_game.attach_players(events, players)
-    assert out[['team_id', 'player', 'started', 'minutes']].values.tolist() == [[1, 'Primo', 1, 89], [2, 'Rival', 0, 30]]
+    assert out[['team_id', 'player', 'started', 'minutes']].values.tolist() == [[1, 'Chispa', 1, 89], [2, 'Rival', 0, 30]]
 
 
 def test_attach_players_leaves_unknown_numbers_empty_and_counts_them():
     """Un dorsal de Veo que no está en `games_players` queda sin jugador y aparece en el recuento."""
     events = make_events({'team_id': 1, 'num': 9}, {'team_id': 1, 'num': 99}, {'team_id': 1, 'num': 99})
-    players = pd.DataFrame({'team_id': [1], 'num': [9], 'player_id': [5], 'player': ['Primo'], 'started': [1], 'minutes': [89]})
+    players = pd.DataFrame({'team_id': [1], 'num': [9], 'player_id': [5], 'player': ['Chispa'], 'started': [1], 'minutes': [89]})
     out = veo_game.attach_players(events, players)
     assert pd.isna(out.loc[out.num == 99, 'player']).all()
     assert veo_game.unknown_numbers(events, players).values.tolist() == [[1, 99, 2]]
 
 
-def test_attach_players_replaces_columns_keeps_rows_and_ignores_duplicate_numbers():
-    """Las columnas de jugador se sustituyen, las filas no se multiplican ni se reordenan y un dorsal repetido no duplica eventos."""
+def test_attach_players_replaces_columns_keeps_rows_and_treats_a_repeated_number_as_unknown():
+    """Las columnas se sustituyen, las filas no se multiplican ni se reordenan, y un dorsal repetido en un equipo queda sin jugador y se cuenta."""
     events = make_events({'team_id': 1, 'num': 8}, {'team_id': 2, 'num': 8})
     events['player'] = 'viejo'
     players = pd.concat([make_players(), make_players().iloc[[0]].assign(player='Copia')], ignore_index=True)
     out = veo_game.attach_players(events, players)
     assert len(out) == len(events)
     assert out['event_id'].tolist() == events['event_id'].tolist()
-    assert out['player'].tolist() == ['Primo', 'Rival']
+    assert out.loc[out.team_id == 1, ['player', 'player_id', 'started', 'minutes']].isna().all().all()
+    assert out.loc[out.team_id == 2, 'player'].tolist() == ['Rival']
+    assert veo_game.unknown_numbers(events, players).values.tolist() == [[1, 8, 1]]
 
 
 def test_attach_players_without_players_leaves_the_four_columns_empty():
@@ -99,7 +101,7 @@ def test_load_game_brings_game_players_events_and_labels(fresh_app, monkeypatch)
     assert calls['football.games_players'] == {'filters': expected}
     assert calls['football.veo_games_actions'] == {'filters': expected}
     assert calls['football.veo_games_events'] == {'filters': expected}
-    assert 'Primo' in loaded.events['player'].tolist() and 'Primo' in loaded.actions['player'].tolist()
+    assert 'Chispa' in loaded.events['player'].tolist() and 'Chispa' in loaded.actions['player'].tolist()
     assert loaded.labels['Actions'] == {'pass': 'Pase', 'shot': 'shot'}
     assert loaded.warnings == []
 
@@ -157,14 +159,14 @@ def test_summary_counts_events_by_team_with_success_rate():
 def test_mean_positions_averages_by_number_without_goalkeepers():
     """La posición media por dorsal promedia sus eventos, deja fuera al portero y admite filtrar por parte."""
     events = make_frame([
-        {'team_id': 1, 'position': 'fp', 'num': 8, 'cx': 40, 'cy': 20, 'split': 1, 'player': 'Primo', 'started': 1},
-        {'team_id': 1, 'position': 'fp', 'num': 8, 'cx': 60, 'cy': 40, 'split': 2, 'player': 'Primo', 'started': 1},
+        {'team_id': 1, 'position': 'fp', 'num': 8, 'cx': 40, 'cy': 20, 'split': 1, 'player': 'Chispa', 'started': 1},
+        {'team_id': 1, 'position': 'fp', 'num': 8, 'cx': 60, 'cy': 40, 'split': 2, 'player': 'Chispa', 'started': 1},
         {'team_id': 1, 'position': 'gk', 'num': 1, 'cx': 5, 'cy': 34, 'split': 1},
         {'team_id': 2, 'position': 'fp', 'num': 9, 'cx': 70, 'cy': 30, 'split': 1},
     ])
     out = veo_game.mean_positions(events, 1)
     assert out.index.tolist() == [8]
-    assert out.loc[8, ['cx', 'cy', 'events', 'player', 'started']].tolist() == [50, 30, 2, 'Primo', 1]
+    assert out.loc[8, ['cx', 'cy', 'events', 'player', 'started']].tolist() == [50, 30, 2, 'Chispa', 1]
     assert veo_game.mean_positions(events, 1, split=2).loc[8, ['cx', 'cy', 'events']].tolist() == [60, 40, 1]
 
 
@@ -238,3 +240,13 @@ def test_video_path_follows_the_name_of_the_events_file():
             'loc': 'away', 'rival_code': 'BEZ'}
     assert veo_game.video_path(game) == 'veo/es-2627/CDL/veo-video-es-2627-5-3-05-cdl-a-bez.mp4'
     assert veo_game.video_path({**game, 'day': 12, 'loc': 'home'}) == 'veo/es-2627/CDL/veo-video-es-2627-5-3-12-cdl-h-bez.mp4'
+
+
+@pytest.mark.parametrize('loc', [None, '', float('nan')])
+def test_video_path_without_loc_says_why(loc):
+    """Sin localía en `teams_games` no se puede saber el nombre del vídeo, y el error lo dice."""
+    game = {'tournament': 'es', 'season': '2627', 'level': 5, 'group': 3, 'day': 5, 'code': 'CDL', 'loc': loc,
+            'rival_code': 'BEZ'}
+    with pytest.raises(veo_game.VeoGameError) as error:
+        veo_game.video_path(game)
+    assert str(error.value) == 'El partido no tiene localía en teams_games: no se puede saber el nombre del vídeo'

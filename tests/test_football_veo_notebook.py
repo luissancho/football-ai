@@ -102,3 +102,47 @@ def test_shots_cell_uses_one_fixed_colour_per_outcome():
         assert "'{}': '{}'".format(outcome, color) in text
     assert 'sorted(' not in text
     assert 'verde: gol' in text
+
+
+def code_cells() -> list[str]:
+    """Texto de cada celda de código del cuaderno."""
+    return [''.join(cell['source']) for cell in read_cells() if cell['cell_type'] == 'code']
+
+
+def only_cell(word: str) -> str:
+    """La única celda de código que contiene `word`."""
+    cells = [text for text in code_cells() if word in text]
+    assert len(cells) == 1, word
+    return cells[0]
+
+
+@pytest.mark.parametrize('word, message', [('outcome_color', 'tiros sin posición no se dibujan'),
+                                               ('veo_game.losses(', 'pérdidas sin posición no se dibujan'),
+                                               ('veo_game.recoveries(', 'recuperaciones sin posición no se dibujan')])
+def test_maps_say_how_many_events_have_no_position(word, message):
+    """Las celdas de tiros, pérdidas y recuperaciones dicen cuántos eventos de cada equipo no se dibujan por no tener posición."""
+    text = only_cell(word)
+    assert message in text and 'for tid, name in team_names.items()' in text
+
+
+def test_the_clip_casts_numbers_and_says_which_events_are_not_drawn():
+    """El dibujo del clip pasa los dorsales a enteros, dice cuántos eventos con dst 0 no dibuja y el Markdown lo explica."""
+    text = only_cell('utils.plot_pitch_clip(')
+    assert "plot['num'] = plot['num'].astype('Int64')" in text
+    assert 'plot.dst == 0' in text and 'no se dibujan porque su destino es su origen (dst = 0)' in text
+    clips = [''.join(cell['source']) for cell in read_cells()
+             if cell['cell_type'] == 'markdown' and ''.join(cell['source']).startswith('## Clips')]
+    assert '`dst`' in clips[0]
+
+
+def test_the_default_moment_of_the_clip_is_the_earliest_shot():
+    """Sin `sel_tsec`, el momento del clip es el tiro del equipo de menor `tsec`, no el primero de la tabla."""
+    text = only_cell('sel_tsec = None')
+    assert 'shot_times.min()' in text and '.iloc[0]' not in text
+
+
+def test_the_pass_network_draws_only_players_with_passes():
+    """La red de pases dibuja solo jugadores con algún pase dado o recibido, y aristas solo entre ellos."""
+    text = only_cell('veo_game.pass_network(')
+    assert 'nodes = nodes[nodes.passes > 0]' in text
+    assert 'edges[edges.num.isin(nodes.index) & edges.dnum.isin(nodes.index)]' in text

@@ -44,13 +44,63 @@ class VeoGame:
 
 
 def _is_empty(frame: pd.DataFrame | None) -> bool:
-    """Whether a query result has no rows."""
+    """
+    Tell whether a query result has no rows.
+
+    Parameters
+    ----------
+    frame : pd.DataFrame or None
+        The result of a query, None when there is none.
+
+    Returns
+    -------
+    bool
+        True if `frame` is None or has no rows.
+    """
     return frame is None or len(frame) == 0
 
 
 def _as_key(values: pd.Series) -> pd.Series:
-    """Shirt numbers and team ids as nullable integers, so that both sides of a merge have the same type."""
+    """
+    Turn shirt numbers or team ids into nullable integers, so that both sides of a merge have the same type.
+
+    Parameters
+    ----------
+    values : pd.Series
+        Numbers, as integers, floats or text.
+
+    Returns
+    -------
+    pd.Series
+        The values as `Int64`; a value that is not a number is missing.
+    """
     return pd.to_numeric(values, errors='coerce').astype('Int64')
+
+
+def _single_players(players: pd.DataFrame, columns: list[str]) -> pd.DataFrame:
+    """
+    Keep the rows of `games_players` whose team and shirt number are known and appear only once.
+
+    Parameters
+    ----------
+    players : pd.DataFrame
+        Rows of `games_players`, with `team_id` and `num`.
+    columns : list[str]
+        Columns to keep besides `team_id` and `num`; missing ones are added empty.
+
+    Returns
+    -------
+    pd.DataFrame
+        `team_id`, `num` (as `Int64`) and `columns`, without the rows whose team or number is missing and
+        without any team and number that appears more than once: such a number cannot say who the player is.
+    """
+    keys = ['team_id', 'num']
+    known = players.reindex(columns=keys + columns).copy()
+    for key in keys:
+        known[key] = _as_key(known[key])
+    known = known.dropna(subset=keys)
+
+    return known[~known.duplicated(subset=keys, keep=False)]
 
 
 def attach_players(frame: pd.DataFrame, players: pd.DataFrame) -> pd.DataFrame:
@@ -58,7 +108,7 @@ def attach_players(frame: pd.DataFrame, players: pd.DataFrame) -> pd.DataFrame:
     Add the player of each row, by team and shirt number.
 
     Adds or replaces `player`, `player_id`, `started` and `minutes`. A row whose team and number are not in
-    `players` gets the four empty: nothing is guessed. A repeated team and number in `players` uses the first one.
+    `players`, or appear in it more than once, gets the four empty: nothing is guessed.
 
     Parameters
     ----------
@@ -73,10 +123,7 @@ def attach_players(frame: pd.DataFrame, players: pd.DataFrame) -> pd.DataFrame:
         A copy of `frame`, with its rows and index unchanged.
     """
     keys = ['team_id', 'num']
-    known = players.reindex(columns=keys + PLAYER_COLUMNS).copy()
-    for key in keys:
-        known[key] = _as_key(known[key])
-    known = known.dropna(subset=keys).drop_duplicates(subset=keys)
+    known = _single_players(players, PLAYER_COLUMNS)
 
     out = frame.drop(columns=PLAYER_COLUMNS, errors='ignore')
     lookup = pd.DataFrame({key: _as_key(out[key]) for key in keys}, index=out.index)
@@ -91,7 +138,7 @@ def attach_players(frame: pd.DataFrame, players: pd.DataFrame) -> pd.DataFrame:
 
 def unknown_numbers(frame: pd.DataFrame, players: pd.DataFrame) -> pd.DataFrame:
     """
-    List the shirt numbers of `frame` that have no player.
+    List the shirt numbers of `frame` that have no player, or more than one in `players`.
 
     Parameters
     ----------
@@ -106,10 +153,7 @@ def unknown_numbers(frame: pd.DataFrame, players: pd.DataFrame) -> pd.DataFrame:
         `team_id`, `num` and `events` (rows of `frame`), sorted by team and number.
     """
     keys = ['team_id', 'num']
-    known = players.reindex(columns=keys).copy()
-    for key in keys:
-        known[key] = _as_key(known[key])
-    known = known.dropna().drop_duplicates().assign(known=True)
+    known = _single_players(players, []).assign(known=True)
 
     rows = pd.DataFrame({key: _as_key(frame[key]) for key in keys}).dropna()
     rows = rows.merge(known, on=keys, how='left')
@@ -178,7 +222,14 @@ def load_game(competition: str, day: int, team: str, lang: str = 'es') -> VeoGam
     warnings = []
 
     def warn(message: str) -> None:
-        """Print a warning and keep it."""
+        """
+        Print a warning and keep it in the warnings of the game.
+
+        Parameters
+        ----------
+        message : str
+            The warning, in Spanish.
+        """
         print(message)
         warnings.append(message)
 
@@ -224,7 +275,21 @@ PITCH_WIDTH = 68
 
 
 def _team_events(events: pd.DataFrame, team_id: int) -> pd.DataFrame:
-    """Rows of `events` of one team."""
+    """
+    Take the events of one team.
+
+    Parameters
+    ----------
+    events : pd.DataFrame
+        Veo events, with `team_id`.
+    team_id : int
+        Team to take.
+
+    Returns
+    -------
+    pd.DataFrame
+        The rows of `events` of that team.
+    """
     return events[_as_key(events['team_id']) == team_id]
 
 
@@ -305,7 +370,21 @@ def mean_positions(events: pd.DataFrame, team_id: int, split: Optional[int] = No
 
 
 def _team_passes(events: pd.DataFrame, team_id: int) -> pd.DataFrame:
-    """Passes of one team whose `success` is 1 or 0."""
+    """
+    Take the passes of one team whose result is known.
+
+    Parameters
+    ----------
+    events : pd.DataFrame
+        Veo events, with `team_id`, `event_type` and `success`.
+    team_id : int
+        Team to take.
+
+    Returns
+    -------
+    pd.DataFrame
+        The rows with `event_type` = `pass` and `success` 1 or 0.
+    """
     rows = _team_events(events, team_id)
     return rows[(rows['event_type'] == 'pass') & rows['success'].isin([0, 1])]
 
@@ -362,8 +441,8 @@ def pass_network(events: pd.DataFrame, team_id: int, min_count: int = 1) -> tupl
     -------
     tuple[pd.DataFrame, pd.DataFrame]
         Nodes, indexed by `num`, with `cx`, `cy` (mean of all the events of the player), `passes` (completed passes
-        given or received, whatever `min_count`) and `started`; and edges, with `num` (passer), `dnum` (receiver) and `count`, of the
-        completed passes that have a receiver and whose `count` is at least `min_count`.
+        given or received, whatever `min_count`) and `started`; and edges, with `num` (passer), `dnum` (receiver)
+        and `count`, of the completed passes that have a receiver and whose `count` is at least `min_count`.
     """
     rows = _team_events(events, team_id)
     done = _team_passes(events, team_id)
@@ -501,7 +580,15 @@ def video_path(game: dict) -> str:
     -------
     str
         `veo/<tournament>-<season>/<CODE>/veo-video-<tournament>-<season>-<level>-<group>-<dd>-<code>-<h|a>-<rival>.mp4`
+
+    Raises
+    ------
+    VeoGameError
+        If the game has no `loc`, which the name needs.
     """
+    loc = game.get('loc')
+    if not isinstance(loc, str) or not loc.strip():
+        raise VeoGameError('El partido no tiene localía en teams_games: no se puede saber el nombre del vídeo')
     code = game['code'].lower()
     return 'veo/{}-{}/{}/veo-video-{}-{}-{}-{}-{:02d}-{}-{}-{}.mp4'.format(
         game['tournament'], game['season'], code.upper(), game['tournament'], game['season'], game['level'],
