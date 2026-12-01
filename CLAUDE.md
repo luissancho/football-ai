@@ -18,7 +18,8 @@ Coding standards are in @AGENTS.md (PEP8, descriptive names, a docstring on ever
 - Work happens on branch `dev`; `master` only receives finished work. Commit messages are long and explanatory, in Spanish: what changed, why, what was verified and what was not.
 - Designs go to `docs/superpowers/specs/YYYY-MM-DD-<topic>-design.md` and are approved by the user before building; plans go to `docs/superpowers/plans/`.
 - `requirements.txt` holds exact pins of versions that were actually run. No `pyproject.toml`.
-- Versioned inputs go in `data/` (reachable as `app.data`); anything downloaded or generated goes in `files/`, which is gitignored.
+- Versioned inputs go in `data/` (reachable as `app.data`); anything downloaded or generated goes in `files/`, which is gitignored. Model weights are never committed (`*.pt` and `*.pth` are gitignored).
+- The remote is public. Read a notebook or data file in full, code and saved outputs, before adding it to git, and keep credentials out of cells: API keys come from `.env` through `config.json` (for example `App.get_().config.football.roboflow.api_key`).
 
 ## Current state — read before running anything
 
@@ -32,6 +33,10 @@ As of 2026-12-01 **only `CatapultSessions` has been run end to end**, and only i
 - The nine pipelines import and build since 2026-12-01. `mtpy/lib/utils.py` imports `mplsoccer` and `moviepy` lazily (inside `build_pitch` and the two video functions) so that pipelines do not depend on them: keep plotting and video imports out of module level there.
 - Data paths are relative to `files/` (`catapult/…`, `instat/…`, `static/…`); the monorepo's `football/` prefix is gone from the pipelines. Catapult sessions are `catapult/<tournament>-<season>/<TEAM>/catapult-session-<chunk>.csv`, with the team folder in upper case and a two-digit day; `read_task` rebuilds that name from the game stored in the database, so a mislabelled file is not loaded: the chunk ends as failed, before anything is deleted, when that file does not exist or when the game is not in `teams_games` (`docs/AUDIT.md`, FUT-20 to FUT-22).
 - Notebooks still do `sys.path.append('../..')` and import `mtpy.lib.football` / `mtpy.helpers`, which no longer exist (now `mtpy/lib/utils.py`, `mtpy/core/utils/helpers.py`).
+
+## What comes next
+
+`docs/ROADMAP.md` holds the user's planned projects, noted on 2026-12-01: a connector for Veo event CSVs modelled on the Instat one, and automatic event generation and tracking from match video (pitch calibration, detection, tracking, event detection). They are notes, not designs: each one is planned and built in its own conversation and starts with a spec the user approves. Read it before starting either.
 
 ## Commands
 
@@ -86,6 +91,6 @@ Football tests are `tests/test_football_utils.py` and `tests/test_football_pipel
 
 **Plotting** (`mtpy/core/utils/dataviz.py`, behind `lib/utils.py` and every notebook). Options are `**kwargs` resolved by `get_params`: an unknown name is dropped silently (`plot_scatter(quad=True)` draws nothing; the option is `show_quad`), and a list value means one value per series, so axis limits must be tuples (`ylim=(0, 10)`, not `[0, 10]`). Tables (`get_df_styler`, and `print_df` on top of it) use `app.fs`, so they need `mtpy.run()` first.
 
-**Reference data is not reproducible from tracked code.** The tables every pipeline depends on (`competitions`, `teams`, `players`, `competitions_teams`, `teams_games`, the `*_models` dictionaries) were seeded from notebooks in `notebooks/build/`, which is gitignored along with `files/`. Those notebooks also import modules that were not brought over (`mtpy.lib.besoccer`).
+**Reference data is not reproducible from tracked code.** The tables every pipeline depends on (`competitions`, `teams`, `players`, `competitions_teams`, `teams_games`, the `*_models` dictionaries) were seeded by hand from notebooks in `notebooks/build/`. Those notebooks are tracked since 2026-12-01 but do not run as they are: they keep the monorepo's imports (`mtpf`, `mtpy.lib.football.…`) and `football/` paths, and one needs `mtpy.lib.besoccer`, which exists only in the monorepo.
 
 **Notebooks** are stored with Git LFS (`*.ipynb`), so diffs and greps need the LFS content checked out. Their saved outputs include tables of player data; that is public data and is kept on purpose (user's decision, 2026-12-01): do not strip the outputs or report them as a privacy problem.

@@ -1,0 +1,86 @@
+# Hoja de ruta de `football-ai`
+
+Anotado el 2026-12-01. Son los planes de Luis a corto y medio plazo, tal como los describió ese día. **No son diseños ni están en marcha**: cada proyecto se planificará e implementará en su propia conversación, poco a poco, y empezará por un diseño en `docs/superpowers/specs/AAAA-MM-DD-<tema>-design.md` que Luis aprueba antes de construir.
+
+En cada proyecto, «Lo que se quiere» es la descripción de Luis. «De qué se parte» es lo que había en el repositorio y en disco el 2026-12-01, comprobado ese día. «Para el diseño» son preguntas que quedaron a la vista al anotarlo; no son decisiones.
+
+Las rutas de datos son relativas a `files/`, que no está en git. En el monorepo de origen llevaban el prefijo `football/` (`files/football/events/…`); aquí no (`files/events/…`).
+
+## Proyecto 1 — Eventos de Veo
+
+### Lo que se quiere
+
+Probar los eventos de Veo, el software de la cámara de grabación: importar sus CSV de eventos de un partido con un conector similar al de Instat, que traduzca sus eventos y datos al sistema que se usa aquí.
+
+### De qué se parte
+
+- **Ejemplo de eventos:** `files/events/veo-L12-bezana-laredo-2026-11-21.csv`. Son 2.220 filas y 25 columnas, con BOM al principio del fichero:
+  `id`, `matchId`, `team`, `eventType`, `outcome`, `periodId`, `periodTimeMs`, `periodClock`, `videoTimeMs`, `videoClock`, `x`, `z`, `playerJersey`, `createdAt`, `modifiedAt`, `attr_degree`, `attr_distance`, `attr_receiver_id`, `attr_receiver_pts`, `attr_receiver_timestamp_ms`, `attr_receiver_x`, `attr_receiver_z`, `attr_receiver_jersey`, `attr_outcome`, `attr_FootballAssist`.
+- **Vídeo del mismo partido:** `files/video/veo-L12-bezana-laredo-2026-11-21.mp4`. 1920×1080, 29,97 fotogramas por segundo, 131 minutos, 4,6 GB.
+- **Qué trae el CSV:**
+  - 21 tipos de evento: `pass` (956), `possession` (617), `duel` (175), `FootballOutOfPlay` (86), `FootballThrowIn` (62), `interception` (52), `tackle` (37), `tackle_target` (37), `dribble_target` (31), `FootballFoul` (27), `dribble` (25), `FootballGoalKick` (21), `foul_target` (21), `FootballFreeKick` (20), `FootballShot` (17), `loose` (13), `save` (7), `FootballKickOff` (6), `FootballCornerKick` (5), `FootballGoal` (4), `FootballPenaltyKick` (1).
+  - El equipo es `Own` u `Opponent` (1.299 y 921 filas), no un nombre.
+  - El jugador es su dorsal (`playerJersey`), no un identificador; falta en 159 filas.
+  - Las coordenadas `x` y `z` van normalizadas entre 0 y 1 (en la muestra, de −0,03 a 1,03) y faltan en 112 filas.
+  - Hay dos relojes: el del periodo (`periodId` 1 y 2, `periodTimeMs`) y el del vídeo (`videoTimeMs`).
+  - `outcome` (0 o 1) viene en 959 filas. Los atributos de receptor, distancia y ángulo (`attr_*`) vienen en 820.
+- **El modelo a imitar es el de Instat**, que queda como código de referencia (no hay cuenta, no se arregla):
+  - `mtpy/lib/instat.py`: agrupa acciones en eventos, los tipifica (tiro, pase, duelo…) y los encadena en jugadas sobre un campo de 105×68.
+  - `mtpy/pipelines/InstatGamesEvents.py` y las tablas `football.instat_games_actions`, `_events`, `_plays` y `_sequences`.
+  - `files/events/es-2223-…-{actions,events,plays,timeline}.csv`: la salida de ese modelo para dos partidos, que sirve de ejemplo del formato de destino.
+  - Antes de reutilizar el modelo de eventos hay que revisar FUT-07 a FUT-14 en `docs/AUDIT.md`: fallos con pandas 2 que no se corrigieron.
+- **Carga:** el patrón de `CatapultSessions` (`rebulk` = borrar el chunk y cargar), probado contra la base de datos local el 2026-12-01.
+
+### Para el diseño
+
+- Cómo se traduce cada tipo de evento de Veo a los del sistema propio, y qué se hace con los que no tienen equivalente (`possession`, los `*_target`).
+- Cómo se identifican el partido y los equipos (`Own` / `Opponent`) frente a `teams_games`, y los jugadores a partir del dorsal.
+- Orientación y escala de las coordenadas (`x`, `z` de 0 a 1 frente a 105×68; sentido del ataque en cada periodo).
+- Si los eventos de Veo van a las tablas de Instat, a unas propias o a unas comunes para todas las fuentes.
+
+## Proyecto 2 — Generación automática de eventos y seguimiento de un partido (event-tracking)
+
+### Lo que se quiere
+
+Continuar el desarrollo del modelo que genera eventos y sigue un partido de forma automática a partir del vídeo. Las grabaciones son de una cámara moderna, pero no de televisión: la calidad es menor, y eso condiciona todo. El proyecto completo, por fases:
+
+1. **Posición en el campo (2.1).** Tratamiento de la perspectiva y detección de las líneas del terreno de juego. Luis está probando TVCalib (<https://mm4spa.github.io/tvcalib/>) en `notebooks/build/LearningSVCalib.ipynb`.
+2. **Detección de jugadores (2.2).** Saber dónde están los jugadores, técnicos, árbitros y el balón en cada fotograma, de qué equipo es cada jugador y su dorsal.
+3. **Seguimiento de jugadores (2.3).** Seguir los movimientos de cada jugador por el campo fotograma a fotograma, incluidos los que salen de plano. Hay grabaciones con vista panorámica que cubren todo el campo.
+4. **Detección de eventos (2.4).** Anotar los eventos de un partido (pases, tiros, goles, tarjetas, etc.) de forma automática, en el formato y con los detalles y campos que se necesitan.
+
+### De qué se parte
+
+- **Posición en el campo (2.1):**
+  - `notebooks/build/LearningSVCalib.ipynb` prueba TVCalib y NBJWCalib sobre cuatro imágenes. Define en el propio cuaderno una interfaz `Calibrator` (`load`, `detect`, `segment`, `calibrate`, `draw_segments`) con dos implementaciones, `TVCalibrator` y `NBJWCalibrator`; el `calibrate` de `TVCalibrator` está sin escribir.
+  - El código de terceros está copiado en `mtpy/lib/TVCalib/` y `mtpy/lib/NBJWCalib/`, sin fichero de licencia; `NBJWCalib` no se puede importar como subpaquete (CV-07). El cuaderno todavía los importa con la ruta del monorepo (`mtpy.lib.football.…`).
+  - `mtpy/lib/cv.py` tiene `Detections.perspective_from_tvcalib` y `perspective_transform`, que proyecta la esquina de la caja en lugar del punto de apoyo (CV-04).
+  - Pesos en `files/learning/models/`: `tvcalib.pt`, `NBJWCalib/`, `TVCalib/`, `sn-pitch-seg`.
+- **Detección (2.2):**
+  - `mtpy/lib/cv.py`: una interfaz `Detector` con `YoloDetector`, `RoboflowDetector` y `DetrDetector`, sobre `supervision`. Defectos conocidos: CV-01, CV-03 y CV-05.
+  - Cuadernos `notebooks/build/LearningCVDetect.ipynb` y `LearningYoloSG.ipynb`.
+  - Pesos en `files/learning/models/`: `yolov8x.pt`, `yolov8x-seg.pt`, `yolo-ff-seg.pt`, `yolo-pp-seg.pt`, `detr-resnet-50`, `sam2`.
+  - La clave de Roboflow se lee de `.env` (`FOOTBALL_ROBOFLOW_API_KEY`).
+  - De la asignación de equipo y la lectura del dorsal no hay nada hecho.
+- **Seguimiento (2.3):**
+  - `Detector.process_video(track=True, smooth=True, trace=True)` usa ByteTrack y el suavizado de `supervision`, pero hoy falla al activar el seguimiento porque lee `self.params`, que no existe (CV-02).
+  - Hay un recorte con vista panorámica en `files/learning/cdl-vim-pan-1.mp4`, junto a otros recortes de partidos (`cdl-*.mp4`, `bundesliga-1.mp4`).
+- **Eventos (2.4):** no hay nada construido. Material de referencia en `notebooks/build/`:
+  - `LearningBundesliga.ipynb`: un conjunto de datos de la Bundesliga con eventos etiquetados sobre vídeo (`files/learning/bundesliga/`).
+  - `StatsBomb.ipynb`: eventos y fotogramas 360 de datos abiertos.
+  - `Wyscout.ipynb`: XML de Sportscode leído con `kloppy` (`files/wyscout/`).
+- **Entorno:** los paquetes de visión están en `requirements-cv.txt`. `ultralytics` y `roboflow` no están instalados y sus versiones fijadas no se han probado. Los pesos de los modelos no van a git (`*.pt` y `*.pth` están en `.gitignore`).
+
+### Para el diseño
+
+- El partido de Veo del proyecto 1 tiene vídeo y eventos del mismo encuentro, con marcas de tiempo sobre el vídeo: puede servir de referencia para medir la detección de eventos (2.4).
+- Qué se hace con el código de terceros sin licencia (CV-07), puesto que el repositorio es público.
+- Dónde viven los pesos y cómo se obtienen, para que un entorno nuevo pueda reproducir las pruebas.
+
+## Pendiente de antes
+
+Lo que quedó abierto al cerrar la preparación del repositorio está en `docs/AUDIT.md`. Lo más cercano a estos dos proyectos:
+
+- **Carga con transacción** (DAT-03, DAT-04): cualquier conector nuevo heredará el patrón de borrar y cargar.
+- **Datos de referencia** (REP-01): los cuadernos de `notebooks/build/` ya están versionados, pero `lib/besoccer`, del que sale `teams_games`, sigue solo en el monorepo.
+- **Sesiones de Catapult pendientes** (REP-03).

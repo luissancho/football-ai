@@ -1,6 +1,9 @@
 /files/
 /log/
-/notebooks/**/build/
+
+# Model weights are downloaded artifacts: they belong in files/, never in git
+*.pt
+*.pth
 
 __pycache__/
 nbproject/
