@@ -1,7 +1,7 @@
 # Conector de eventos de Veo — diseño
 
 - **Fecha:** 2026-12-01
-- **Estado:** aprobada por Luis el 2026-12-01. No hay nada construido.
+- **Estado:** aprobada por Luis el 2026-12-01. Construido el 2026-12-01 (plan `docs/superpowers/plans/2026-12-01-veo-events.md`); no se ha ejecutado nunca contra una base de datos y la puesta en marcha (6.8) está pendiente.
 - **Origen:** Proyecto 1 de `docs/ROADMAP.md`.
 - **Ejemplo de trabajo:** `files/events/veo-L12-bezana-laredo-2026-11-21.csv` (Bezana–Laredo, jornada 12, competición `es-2627-5-3`) y su vídeo en `files/video/`.
 
