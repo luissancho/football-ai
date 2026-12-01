@@ -323,6 +323,8 @@ TIME_EPSILON_S = 1e-6
 
 PASS_EVENTS = {'throw_in': 'throwin', 'goal_kick': 'goal_kick', 'free_kick': 'free_kick_pass',
                'corner_kick': 'corner_pass'}
+SHOT_EVENTS = {'free_kick': 'free_kick_shot', 'penalty_kick': 'penalty_shot'}
+GOAL_CENTRE = (PITCH_DIM[0], PITCH_DIM[1] / 2)
 SUB_ORDER = ['pickup', 'duel', 'pass', 'shot', 'interception', 'foul']
 BUILDER_COLUMNS = ['action_id', 'tuple_id', 'event_type', 'event', 'success', 'outcome', 'dnum', 'dx', 'dy']
 ACTION_TEXT_COLUMNS = ['veo_id', 'team', 'player', 'action', 'position', 'shot_outcome']
@@ -658,8 +660,150 @@ def _passes(rows: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(records, columns=BUILDER_COLUMNS)
 
 
+def _rivals(rows: pd.DataFrame, team_id: float) -> pd.Series:
+    """Mark the rows of the team that is not ``team_id``.
+
+    Parameters
+    ----------
+    rows : pd.DataFrame
+        Actions of the game as builders receive them (see ``_prepare_rows``), or a subset of them.
+    team_id : float
+        Team of reference; ``NaN`` has no rival.
+
+    Returns
+    -------
+    pd.Series
+        Boolean mask with the index of ``rows``: ``True`` where ``team_id`` is known and differs from the given one.
+    """
+    if pd.isna(team_id):
+        return pd.Series(False, index=rows.index)
+    return rows['team_id'].notna() & (rows['team_id'] != team_id)
+
+
+def _shot_ending(rows: pd.DataFrame, shot: tuple) -> tuple[float, str | None, float]:
+    """Tell how a shot ended, only from what Veo tags.
+
+    In order of preference: ``goal`` if the shot has ``shot_outcome`` ``goal``; ``saved`` if a rival ``save`` lies
+    between the shot and ``SAVE_WINDOW_S`` after it (``dnum`` is the keeper, the first such save); ``wide`` if the
+    first later row of the same ``split`` that is not a ``save`` is ``out_of_play`` and the first restart after
+    that ``out_of_play`` is a rival ``goal_kick``; otherwise it cannot be known.
+
+    Parameters
+    ----------
+    rows : pd.DataFrame
+        Actions of the game as builders receive them (see ``_prepare_rows``).
+    shot : tuple
+        The ``shot`` row (a named tuple from ``itertuples``).
+
+    Returns
+    -------
+    tuple[float, str | None, float]
+        ``success`` (1, 0 or ``NaN``), ``outcome`` (``'goal'``, ``'saved'``, ``'wide'`` or ``None``) and ``dnum``
+        (the keeper's ``num`` on a save, else ``NaN``).
+    """
+    if shot.shot_outcome == 'goal':
+        return 1, 'goal', math.nan
+    delay = rows['tsec'] - shot.tsec
+    saves = rows[(rows['action'] == 'save') & _rivals(rows, shot.team_id) & (delay >= -TIME_EPSILON_S)
+                 & (delay <= SAVE_WINDOW_S + TIME_EPSILON_S)]
+    if not saves.empty:
+        return 1, 'saved', saves.sort_values('tsec', kind='stable')['num'].iloc[0]
+    later = rows[(rows['split'] == shot.split) & (rows['action_id'] > shot.action_id)]
+    played = later[later['action'] != 'save']
+    if not played.empty and played['action'].iloc[0] == 'out_of_play':
+        out_id = played['action_id'].iloc[0]
+        restart = later[(later['action_id'] > out_id) & later['action'].isin(RESTARTS)].iloc[:1]
+        if (restart['action'] == 'goal_kick').any() and _rivals(restart, shot.team_id).any():
+            return 0, 'wide', math.nan
+    return math.nan, None, math.nan
+
+
+def _shots(rows: pd.DataFrame) -> pd.DataFrame:
+    """Build one event per ``shot`` row, and one per ``goal`` row that has no shot.
+
+    A ``shot`` row is ``shot`` / ``shot``, or ``free_kick_shot`` or ``penalty_shot`` when ``_restarts`` gives it a
+    ``free_kick`` or a ``penalty_kick`` (``SHOT_EVENTS``). Its destination is the centre of the goal
+    (``GOAL_CENTRE``) and ``success``, ``outcome`` and ``dnum`` come from ``_shot_ending``. A ``goal`` row without a
+    ``shot`` of its team in the ``GOAL_WINDOW_S`` before it is a ``shot`` / ``shot`` event with ``success`` 1 and
+    outcome ``goal``, so that no goal is lost; it has no destination, and since Veo gives such rows no
+    coordinates, ``_finish`` leaves ``dx``, ``dy``, ``dst`` and ``dadv`` empty. The other ``goal`` rows give
+    nothing.
+
+    Parameters
+    ----------
+    rows : pd.DataFrame
+        Actions of the game as builders receive them (see ``_prepare_rows``).
+
+    Returns
+    -------
+    pd.DataFrame
+        Columns ``BUILDER_COLUMNS``, with ``tuple_id`` equal to ``action_id``.
+    """
+    restarts = _restarts(rows)
+    shots = rows[rows['action'] == 'shot']
+    records = []
+    for shot in shots.itertuples(index=False):
+        success, outcome, dnum = _shot_ending(rows, shot)
+        records.append({
+            'action_id': shot.action_id, 'tuple_id': shot.action_id, 'event_type': 'shot',
+            'event': SHOT_EVENTS.get(restarts.get(shot.action_id), 'shot'), 'success': success,
+            'outcome': outcome, 'dnum': dnum, 'dx': GOAL_CENTRE[0], 'dy': GOAL_CENTRE[1],
+        })
+    for goal in rows[rows['action'] == 'goal'].itertuples(index=False):
+        delay = goal.tsec - shots['tsec']
+        before = shots[(shots['team_id'] == goal.team_id) & (delay >= -TIME_EPSILON_S)
+                       & (delay <= GOAL_WINDOW_S + TIME_EPSILON_S)]
+        if before.empty:
+            records.append({
+                'action_id': goal.action_id, 'tuple_id': goal.action_id, 'event_type': 'shot', 'event': 'shot',
+                'success': 1, 'outcome': 'goal', 'dnum': math.nan, 'dx': math.nan, 'dy': math.nan,
+            })
+    return pd.DataFrame(records, columns=BUILDER_COLUMNS)
+
+
+def _fouls(rows: pd.DataFrame) -> pd.DataFrame:
+    """Build one event per ``foul`` row.
+
+    The event is ``foul`` / ``foul`` with ``success`` 0 and outcome ``foul``. ``dnum`` is the ``num`` of a rival
+    ``foul_target`` row in the same ``event_id`` (the player who receives the foul). It is ``penalty`` (event and
+    outcome) when the first restart of the same ``split`` after the foul is a rival ``penalty_kick`` and no other
+    foul of the same team lies between them. A ``foul_target`` row gives no event of its own.
+
+    Parameters
+    ----------
+    rows : pd.DataFrame
+        Actions of the game as builders receive them (see ``_prepare_rows``).
+
+    Returns
+    -------
+    pd.DataFrame
+        Columns ``BUILDER_COLUMNS``, one row per ``foul`` row, with ``tuple_id`` equal to ``action_id``; the
+        destination is left empty (it is the origin).
+    """
+    fouls = rows[rows['action'] == 'foul']
+    targets = rows[rows['action'] == 'foul_target']
+    restarts = rows[rows['action'].isin(RESTARTS)]
+    records = []
+    for foul in fouls.itertuples(index=False):
+        received = targets[(targets['event_id'] == foul.event_id) & _rivals(targets, foul.team_id)]
+        name = 'foul'
+        kick = restarts[(restarts['split'] == foul.split) & (restarts['action_id'] > foul.action_id)].iloc[:1]
+        if (kick['action'] == 'penalty_kick').any() and _rivals(kick, foul.team_id).any():
+            kick_id = kick['action_id'].iloc[0]
+            between = fouls[(fouls['team_id'] == foul.team_id) & (fouls['action_id'] > foul.action_id)
+                            & (fouls['action_id'] < kick_id)]
+            if between.empty:
+                name = 'penalty'
+        records.append({
+            'action_id': foul.action_id, 'tuple_id': foul.action_id, 'event_type': 'foul', 'event': name,
+            'success': 0, 'outcome': name, 'dnum': received['num'].iloc[0] if not received.empty else math.nan,
+            'dx': math.nan, 'dy': math.nan,
+        })
+    return pd.DataFrame(records, columns=BUILDER_COLUMNS)
+
+
 # The builders, called in this order by ``build_events``; a new one is defined above and appended here.
-BUILDERS = [_passes]
+BUILDERS = [_passes, _shots, _fouls]
 
 
 def _typed_events(events: pd.DataFrame) -> pd.DataFrame:

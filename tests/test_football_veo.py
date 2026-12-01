@@ -269,3 +269,66 @@ def test_build_events_gives_the_same_frame_with_the_actions_as_read_from_the_tab
     expected = veo.build_events(actions)
     assert expected.event.tolist() == ['throwin', 'pass'] and expected.outcome.tolist() == ['completed', 'out']
     pd.testing.assert_frame_equal(veo.build_events(read), expected)
+
+
+RIVAL_KEEPER = {'team_id': 2, 'num': 1, 'position': 'gk'}
+
+
+@pytest.mark.parametrize('tagged, after, success, outcome, dnum', [
+    ({}, [], None, None, None),
+    ({'outcome': 1, 'shot_outcome': 'goal'}, [{'action': 'goal', 'tsec': 10.8, 'cx': None, 'cy': None}], 1, 'goal', None),
+    ({}, [{'action': 'save', 'tsec': 11.5, **RIVAL_KEEPER}], 1, 'saved', 1),
+    ({}, [{'action': 'save', 'tsec': 12.5, **RIVAL_KEEPER}], None, None, None),
+    ({}, [{'action': 'out_of_play', 'tsec': 11, 'cx': None, 'cy': None}, {'action': 'goal_kick', 'tsec': 30, **RIVAL_KEEPER}], 0, 'wide', None),
+    ({}, [{'action': 'out_of_play', 'tsec': 11, 'cx': None, 'cy': None}, {'action': 'corner_kick', 'tsec': 30}], None, None, None),
+    ({}, [{'action': 'save', 'tsec': 10.5, **RIVAL_KEEPER}, {'action': 'out_of_play', 'tsec': 11, 'cx': None, 'cy': None},
+          {'action': 'goal_kick', 'tsec': 30, **RIVAL_KEEPER}], 1, 'saved', 1),
+])
+def test_a_shot_says_how_it_ended_only_when_veo_tells(tagged, after, success, outcome, dnum):
+    """Gol, parada o fuera salen de las filas de Veo; lo demás queda vacío. La parada manda sobre el saque de puerta."""
+    events = veo.build_events(make_actions({'action': 'shot', 'tsec': 10, 'cx': 90, 'cy': 30, **tagged}, *after))
+    shot = event(events, 1)
+    assert (shot.event_type, shot.event, shot.dx, shot.dy, shot.dst) == ('shot', 'shot', 105, 34, 15.5)
+    for value, expected in ((shot.success, success), (shot.outcome, outcome), (shot.dnum, dnum)):
+        assert value == expected or (expected is None and pd.isna(value))
+    assert (events.event_type == 'shot').sum() == 1
+
+
+@pytest.mark.parametrize('before, name', [
+    ({'action': 'free_kick', 'tsec': 10}, 'free_kick_shot'),
+    ({'action': 'free_kick', 'tsec': 8, 'num': None, 'cx': None, 'cy': None}, 'free_kick_shot'),
+    ({'action': 'free_kick', 'tsec': 5, 'num': None, 'cx': None, 'cy': None}, 'shot'),
+    ({'action': 'penalty_kick', 'tsec': 10}, 'penalty_shot'),
+])
+def test_a_restart_names_the_shot(before, name):
+    """Un tiro junto a una falta o un penalti, o tras una falta suelta en tres segundos, lleva su subtipo."""
+    events = veo.build_events(make_actions(before, {'action': 'shot', 'tsec': 10.02}))
+    assert events.event.tolist() == [name]
+
+
+def test_a_goal_without_a_shot_is_still_a_goal():
+    """Un gol sin tiro en los tres segundos anteriores es un evento de tiro con gol y sin posición."""
+    events = veo.build_events(make_actions(
+        {'action': 'shot', 'tsec': 10}, {'action': 'goal', 'tsec': 20, 'num': None, 'cx': None, 'cy': None},
+    ))
+    goal = event(events, 2)
+    assert (goal.event_type, goal.event, goal.success, goal.outcome, goal.action) == ('shot', 'shot', 1, 'goal', 'goal')
+    assert pd.isna(goal.cx) and pd.isna(goal.num) and pd.isna(goal.dst) and pd.isna(event(events, 1).outcome)
+
+
+def test_only_the_last_foul_before_a_penalty_kick_is_the_penalty():
+    """La falta lleva el dorsal de quien la recibe; con el juego seguido, solo la última antes del lanzamiento es penalti."""
+    events = veo.build_events(make_actions(
+        {'action': 'foul', 'team_id': 2, 'num': 6, 'tsec': 10},
+        {'action': 'pass', 'outcome': 1, 'tsec': 13, 'dnum': 9, 'dx': 90, 'dy': 30, 'dtsec': 15},
+        {'action': 'foul_target', 'num': 9, 'tsec': 15},
+        {'action': 'foul', 'team_id': 2, 'num': 4, 'tsec': 15.03},
+        {'action': 'penalty_kick', 'num': 10, 'tsec': 60}, {'action': 'shot', 'num': 10, 'tsec': 60},
+        {'action': 'foul', 'num': 5, 'tsec': 90},
+        {'action': 'free_kick', 'team_id': 2, 'tsec': 100},
+    ))
+    fouls = events[events.event_type == 'foul'].set_index('action_id')
+    assert fouls.event.to_dict() == {1: 'foul', 4: 'penalty', 7: 'foul'}
+    assert fouls.outcome.to_dict() == {1: 'foul', 4: 'penalty', 7: 'foul'} and set(fouls.success) == {0}
+    assert fouls.dnum.loc[4] == 9 and pd.isna(fouls.dnum.loc[1])
+    assert not (events.action == 'foul_target').any()
