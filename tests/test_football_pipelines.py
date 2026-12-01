@@ -7,13 +7,10 @@ import glob
 import json
 import os
 import sys
-import types
 
 import pandas as pd
 import pytest
 
-from mtpy.core.data import SQLAdapter
-from mtpy.core.io import FileSystem
 from tests.veo_samples import GAME as VEO_GAME, match_rows, veo_rows
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
@@ -28,39 +25,6 @@ VEO_CHUNK = 'es-2627-5-3-12-cdl-a-bez'
 VEO_FILE = 'veo/es-2627/CDL/veo-events-es-2627-5-3-12-cdl-a-bez.csv'
 VEO_TEAMS = pd.DataFrame({'team_id': [1, 2], 'code': ['CDL', 'BEZ'], 'name': ['CD Laredo', 'CD Bezana']})
 VEO_WHERE = 'competition_id = 3 AND day = 12 AND game_id = 99'
-
-
-class RecordingAdapter(SQLAdapter):
-    """Adaptador SQL que anota en `statements` las sentencias recibidas y no abre ninguna conexión."""
-
-    def __init__(self):
-        super().__init__({}, 'test')
-        self.statements = []
-
-    def _build_client(self):
-        return self
-
-    def connect(self, force=False):
-        return self
-
-    def disconnect(self):
-        return self
-
-    def execute(self, query, **kwargs):
-        self.statements.append(' '.join(str(query).split()))
-
-
-@pytest.fixture
-def football_app(fresh_app, tmp_path):
-    """`App` con la carpeta temporal como `files/`, un logger mudo y el adaptador que anota sentencias."""
-    def quiet(*args, **kwargs):
-        return None
-
-    fresh_app.set('logger', types.SimpleNamespace(debug=quiet, info=quiet, error=quiet))
-    fresh_app.set('fs', FileSystem(str(tmp_path)))
-    fresh_app.set('fspath', str(tmp_path))
-    fresh_app.set('db', RecordingAdapter())
-    return fresh_app
 
 
 def build_pipeline(name):

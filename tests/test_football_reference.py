@@ -1,8 +1,10 @@
 import os
+import types
 
 import pandas as pd
 import pytest
 
+from mtpy import jobs
 from mtpy.core.io import FileSystem
 from mtpy.lib import reference
 from mtpy.models import football as models
@@ -147,3 +149,67 @@ def test_an_incomplete_stored_competition_matches_nothing_and_still_counts_for_i
                            'instat_alias': [None]})
     plan = reference.build_plan(sheet, calendar, broken, TEAMS, empty('CompetitionsTeams'), empty('TeamsGames'))
     assert plan['competitions'].id.tolist() == [12]
+
+
+@pytest.fixture
+def reference_app(football_app, tmp_path, monkeypatch):
+    """Hoja y calendario de prueba en `data/`, las cuatro tablas simuladas (`tables`) y las secuencias ajustadas (`resets`)."""
+    tables = {'Competitions': empty('Competitions'), 'Teams': TEAMS,
+              'CompetitionsTeams': empty('CompetitionsTeams'), 'TeamsGames': empty('TeamsGames')}
+    resets = []
+    football_app.set('data', write_reference(tmp_path))
+    for name in tables:
+        monkeypatch.setattr(getattr(models, name), 'get_results',
+                            lambda self, query=None, formatted=False: tables[type(self).__name__])
+    monkeypatch.setattr(models.Model, 'reset_autokey', lambda self: resets.append(self.table))
+    return types.SimpleNamespace(db=football_app.db, data=football_app.data, tables=tables, resets=resets)
+
+
+def test_reference_shows_the_plan_and_writes_nothing_without_apply(reference_app):
+    """Sin `apply` el job enseña el plan y no envía ninguna escritura."""
+    job = jobs.Reference()
+    job.dispatch(key='es-2627')
+    assert reference_app.db.statements == [] and reference_app.resets == []
+    assert job.lines[:4] == ['Competiciones nuevas: 1 (es-2627-5-3)', 'Equipos nuevos: 0',
+                             'Enlaces competición-equipo nuevos: 2', 'Partidos nuevos o cambiados: 1']
+    assert job.lines[-1] == 'No se ha escrito nada. Para aplicar el plan, repite con "apply": true'
+
+
+def test_reference_applies_the_plan_in_order(reference_app):
+    """Con `apply` escribe competición, enlaces y partido, por ese orden, y ajusta las secuencias."""
+    job = jobs.Reference()
+    job.dispatch(key='es-2627', apply=True)
+    competitions, links, games = reference_app.db.statements
+    assert competitions.startswith('INSERT INTO football.competitions ') and 'ON CONFLICT' in competitions
+    assert links == ('INSERT INTO football.competitions_teams ("competition_id", "team_id") '
+                     'VALUES (1, 40), (1, 252) ON CONFLICT DO NOTHING')
+    assert games.startswith('INSERT INTO football.teams_games ') and 'ON CONFLICT' in games
+    assert reference_app.resets == ['football.competitions', 'football.teams', 'football.teams_games']
+    assert job.lines[-1] == 'Plan aplicado'
+
+
+def test_reference_has_nothing_to_write_the_second_time(reference_app):
+    """Repetir el job con lo ya cargado no envía ninguna escritura."""
+    sheet, calendar = read(reference_app.data)
+    plan = reference.build_plan(sheet, calendar, *[reference_app.tables[name] for name in
+                                                   ('Competitions', 'Teams', 'CompetitionsTeams', 'TeamsGames')])
+    reference_app.tables.update(Competitions=plan['competitions'], CompetitionsTeams=plan['competitions_teams'],
+                                TeamsGames=plan['teams_games'])
+    job = jobs.Reference()
+    job.dispatch(key='es-2627', apply=True)
+    assert reference_app.db.statements == [] and job.lines[-1] == 'No hay nada que escribir'
+
+
+def test_reference_needs_a_key(reference_app):
+    """Sin la clave `<torneo>-<temporada>` el job falla diciendo qué falta."""
+    with pytest.raises(ValueError, match='key'):
+        jobs.Reference().dispatch()
+
+
+def test_the_draft_files_of_es_2627_are_valid(fresh_app):
+    """El borrador versionado en `data/reference/` se lee sin errores y trae el partido del ejemplo."""
+    sheet, calendar = read(FileSystem(os.path.join(ROOT, 'data')))
+    assert sheet[['level', 'group', 'name', 'code']].values.tolist() == [[5, 3, 'CD Laredo', 'CDL'], [5, 3, 'CD Bezana', 'BEZ']]
+    game = calendar.iloc[0]
+    assert (game.team, game.day, game['loc'], game.rival, game.date) == ('CDL', 12, 'away', 'BEZ', pd.Timestamp('2026-11-21'))
+    assert pd.isna(game.score_team) and len(calendar) == 1
