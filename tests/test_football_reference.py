@@ -58,9 +58,15 @@ def test_reference_files_are_read_with_their_competition_and_trimmed(fresh_app, 
     (None, CALENDAR.replace('away', 'fuera'), 'fuera'),
     (None, CALENDAR.replace(',,', ',3,'), 'marcador'),
     (None, CALENDAR + CALENDAR.split('\n')[1] + '\n', 'jornada 12'),
+    (None, CALENDAR.replace('2026-11-21', '21/11/2026'), '21/11/2026'),
+    (None, CALENDAR.replace('2026-11-21', '05/11/2026'), '05/11/2026'),
+    (None, CALENDAR.replace('2026-11-21', '2026-11-31'), '2026-11-31'),
+    (None, CALENDAR.replace('2026-11-21', '2026-1-5'), '2026-1-5'),
+    (None, CALENDAR.replace('BEZ', 'CDL'), 'propio equipo CDL'),
 ])
 def test_reference_files_that_break_the_format_are_rejected(fresh_app, tmp_path, tabs, calendar, word):
-    """Una pestaña mal nombrada, un código repetido o mal formado, un `loc` raro o medio marcador se rechazan."""
+    """Una pestaña mal nombrada, un código repetido o mal formado, un `loc` raro, medio marcador, una fecha que no es
+    AAAA-MM-DD o un rival que es el propio equipo se rechazan."""
     with pytest.raises(reference.ReferenceFileError, match=word):
         read(write_reference(tmp_path, tabs=tabs, calendar=calendar))
 
@@ -85,7 +91,7 @@ def test_the_plan_adds_what_is_missing_and_numbers_it_after_what_exists(fresh_ap
     assert (game.result, game.score_team, game.score_rival) == ('won', 3, 1)
     assert reference.describe_plan(plan) == [
         'Competiciones nuevas: 1 (es-2627-5-3)', 'Equipos nuevos: 0',
-        'Enlaces competición-equipo nuevos: 2', 'Partidos nuevos o cambiados: 1',
+        'Enlaces competición-equipo nuevos: 2', 'Partidos nuevos: 1', 'Partidos cambiados: 0',
     ]
 
 
@@ -170,8 +176,8 @@ def test_reference_shows_the_plan_and_writes_nothing_without_apply(reference_app
     job = jobs.Reference()
     job.dispatch(key='es-2627')
     assert reference_app.db.statements == [] and reference_app.resets == []
-    assert job.lines[:4] == ['Competiciones nuevas: 1 (es-2627-5-3)', 'Equipos nuevos: 0',
-                             'Enlaces competición-equipo nuevos: 2', 'Partidos nuevos o cambiados: 1']
+    assert job.lines[:5] == ['Competiciones nuevas: 1 (es-2627-5-3)', 'Equipos nuevos: 0',
+                             'Enlaces competición-equipo nuevos: 2', 'Partidos nuevos: 1', 'Partidos cambiados: 0']
     assert job.lines[-1] == 'No se ha escrito nada. Para aplicar el plan, repite con "apply": true'
 
 
@@ -189,15 +195,19 @@ def test_reference_applies_the_plan_in_order(reference_app):
 
 
 def test_reference_has_nothing_to_write_the_second_time(reference_app):
-    """Repetir el job con lo ya cargado no envía ninguna escritura."""
+    """Una segunda pasada no escribe nada; con `apply`, y solo con él, ajusta igualmente las secuencias."""
     sheet, calendar = read(reference_app.data)
     plan = reference.build_plan(sheet, calendar, *[reference_app.tables[name] for name in
                                                    ('Competitions', 'Teams', 'CompetitionsTeams', 'TeamsGames')])
     reference_app.tables.update(Competitions=plan['competitions'], CompetitionsTeams=plan['competitions_teams'],
                                 TeamsGames=plan['teams_games'])
+    dry = jobs.Reference()
+    dry.dispatch(key='es-2627')
+    assert reference_app.resets == [] and dry.lines[-1] == 'No hay nada que escribir'
     job = jobs.Reference()
     job.dispatch(key='es-2627', apply=True)
     assert reference_app.db.statements == [] and job.lines[-1] == 'No hay nada que escribir'
+    assert reference_app.resets == ['football.competitions', 'football.teams', 'football.teams_games']
 
 
 def test_reference_needs_a_key(reference_app):
@@ -213,3 +223,69 @@ def test_the_draft_files_of_es_2627_are_valid(fresh_app):
     game = calendar.iloc[0]
     assert (game.team, game.day, game['loc'], game.rival, game.date) == ('CDL', 12, 'away', 'BEZ', pd.Timestamp('2026-11-21'))
     assert pd.isna(game.score_team) and len(calendar) == 1
+
+
+def test_a_changed_game_is_listed_with_its_stored_and_new_values(fresh_app, tmp_path):
+    """Un partido guardado sin marcador que el calendario completa cuenta como cambiado y se describe columna a columna."""
+    sheet, calendar = read(write_reference(tmp_path, calendar=CALENDAR.replace(',,', ',3,1')))
+    stored = stored_game(score_team=None, score_rival=None, result=None)
+    plan = reference.build_plan(sheet, calendar, STORED_COMPETITION, TEAMS, empty('CompetitionsTeams'), stored)
+    change = 'es-2627-5-3 CDL jornada 12: score_team vacío → 3, score_rival vacío → 1, result vacío → won'
+    assert plan['changes'] == [change] and plan['teams_games'].id.tolist() == [9]
+    assert reference.describe_plan(plan)[3:] == ['Partidos nuevos: 0', 'Partidos cambiados: 1', 'Cambio: ' + change]
+
+
+def test_a_change_of_date_place_and_rival_is_described_in_column_order(fresh_app, tmp_path):
+    """Fecha, campo y rival cambiados salen en ese orden, la fecha como AAAA-MM-DD y los números sin decimales."""
+    sheet, calendar = read(write_reference(tmp_path, calendar=CALENDAR.replace(',,', ',3,1')))
+    stored = stored_game(date=pd.Timestamp('2026-11-22'), loc='home', team_rival_id=40.0)
+    plan = reference.build_plan(sheet, calendar, STORED_COMPETITION, TEAMS, empty('CompetitionsTeams'), stored)
+    assert plan['changes'] == ['es-2627-5-3 CDL jornada 12: date 2026-11-22 → 2026-11-21, loc home → away, '
+                               'team_rival_id 40 → 252']
+
+
+def test_a_team_name_repeated_in_the_database_stops_the_plan(fresh_app, tmp_path):
+    """Si un nombre de la hoja coincide con dos equipos guardados, el plan se para y nombra los dos id."""
+    sheet, calendar = read(write_reference(tmp_path))
+    teams = pd.concat([TEAMS, TEAMS.iloc[[1]].assign(id=300)], ignore_index=True)
+    with pytest.raises(ValueError, match=r'^El equipo CD Bezana está repetido en la base de datos \(id 252, 300\): '
+                                         'corrige la tabla antes de seguir$'):
+        reference.build_plan(sheet, calendar, empty('Competitions'), teams, empty('CompetitionsTeams'), empty('TeamsGames'))
+
+
+@pytest.mark.parametrize('apply', ['false', 'true', 1, 0, None])
+def test_reference_apply_must_be_a_boolean(reference_app, monkeypatch, apply):
+    """Un `apply` que no es true ni false es un error antes de leer nada: no se lee ni se escribe ninguna tabla."""
+    read_tables = []
+    monkeypatch.setattr(models.Model, 'get_results', lambda self, query=None, formatted=False: read_tables.append(self.table))
+    with pytest.raises(ValueError, match='El parámetro "apply" debe ser true o false'):
+        jobs.Reference().dispatch(key='es-2627', apply=apply)
+    assert read_tables == [] and reference_app.db.statements == [] and reference_app.resets == []
+
+
+def test_reference_writes_the_same_upserts_with_a_stage_area(reference_app):
+    """Con zona de stage activa el job envía las mismas sentencias `INSERT … ON CONFLICT`, sin `COPY`, `DELETE` ni tabla clon."""
+    jobs.Reference().dispatch(key='es-2627', apply=True)
+    direct = list(reference_app.db.statements)
+    reference_app.db.statements.clear()
+    reference_app.db.stage_dir = 'stage'
+    assert models.TeamsGames().stage
+
+    jobs.Reference().dispatch(key='es-2627', apply=True)
+
+    assert reference_app.db.statements == direct and len(direct) == 3
+    assert not any(word in statement for statement in direct for word in ('COPY', 'DELETE', '__stage', 'CREATE'))
+    games = direct[2]
+    assert games.startswith('INSERT INTO football.teams_games ("id", ') and 'ON CONFLICT ("id") DO UPDATE SET' in games
+
+
+def test_reference_adds_a_missing_team_in_order(reference_app):
+    """Con un equipo de la hoja que no está guardado, `apply` escribe competición, equipo, enlaces y partido, por ese orden."""
+    reference_app.tables['Teams'] = TEAMS.iloc[:1]
+    jobs.Reference().dispatch(key='es-2627', apply=True)
+    competitions, teams, links, games = reference_app.db.statements
+    assert competitions.startswith('INSERT INTO football.competitions ')
+    assert teams.startswith('INSERT INTO football.teams ("id", ') and 'ON CONFLICT ("id") DO UPDATE SET' in teams
+    assert "VALUES ('41', 'CD Bezana', 'BEZ'," in teams
+    assert links.startswith('INSERT INTO football.competitions_teams ') and '(1, 40), (1, 41)' in links
+    assert games.startswith('INSERT INTO football.teams_games ') and "'41'" in games

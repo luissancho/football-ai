@@ -2,10 +2,12 @@
 
 Nothing here opens a database connection: the current content of the tables is handed in as DataFrames.
 """
+import datetime
 import os
 import re
 from typing import Any, Optional
 
+import numpy as np
 import pandas as pd
 
 from mtpy.core.io import FileSystem
@@ -17,6 +19,8 @@ CALENDAR_COLUMNS = ['tournament', 'season', 'level', 'group', 'team', 'day', 'da
 CALENDAR_FILE_COLUMNS = ['day', 'date', 'loc', 'rival', 'score_team', 'score_rival']
 TAB_PATTERN = re.compile(r'^([0-9])-([0-9])$')
 CODE_PATTERN = re.compile(r'^[A-Z]{3}$')
+DATE_PATTERN = re.compile(r'^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+CHANGE_COLUMNS = ['date', 'loc', 'team_rival_id', 'score_team', 'score_rival', 'result']
 
 
 class ReferenceFileError(ValueError):
@@ -67,12 +71,12 @@ def read_competitions_teams(fs: FileSystem, key: str) -> pd.DataFrame:
         raise ReferenceFileError(f'Falta la hoja de equipos {name}')
 
     rows: list[dict[str, Any]] = []
-    excel = pd.ExcelFile(fs.get_path(name))
-    for tab in excel.sheet_names:
+    with pd.ExcelFile(fs.get_path(name)) as excel:
+        frames = {tab: excel.parse(tab, dtype=str).dropna(how='all') for tab in excel.sheet_names}
+    for tab, frame in frames.items():
         match = TAB_PATTERN.match(str(tab))
         if match is None:
             raise ReferenceFileError(f'La pestaña "{tab}" de {name} debe llamarse <nivel>-<grupo>, por ejemplo 5-3')
-        frame = excel.parse(tab, dtype=str).dropna(how='all')
         missing = [column for column in ('name', 'code') if column not in frame.columns]
         if missing:
             raise ReferenceFileError(f'A la pestaña "{tab}" de {name} le falta la columna {", ".join(missing)}')
@@ -146,6 +150,8 @@ def parse_calendar(frame: pd.DataFrame, file_name: str, tournament: str, season:
     """
     Validate and type the rows of one calendar file.
 
+    A date must be written ``YYYY-MM-DD`` (or left empty), and the rival cannot be the team of the calendar.
+
     Parameters
     ----------
     frame : pd.DataFrame
@@ -186,10 +192,19 @@ def parse_calendar(frame: pd.DataFrame, file_name: str, tournament: str, season:
             raise ReferenceFileError(f'El valor "{loc}" de loc en la jornada {day} de {file_name} no es home ni away')
 
         date_text = clean(record['date'])
-        try:
-            date = pd.Timestamp(date_text) if date_text else pd.NaT
-        except ValueError:
-            raise ReferenceFileError(f'La fecha "{date_text}" de la jornada {day} de {file_name} no es válida')
+        date = pd.NaT
+        if date_text:
+            try:
+                date = pd.to_datetime(date_text, format='%Y-%m-%d') if DATE_PATTERN.match(date_text) else None
+            except ValueError:
+                date = None
+            if date is None:
+                raise ReferenceFileError(
+                    f'La fecha "{date_text}" de la jornada {day} de {file_name} no es válida: debe ser AAAA-MM-DD')
+
+        rival = clean(record['rival'])
+        if rival.upper() == team:
+            raise ReferenceFileError(f'El rival de la jornada {day} de {file_name} es el propio equipo {team}')
 
         scores = [clean(record['score_team']), clean(record['score_rival'])]
         if bool(scores[0]) != bool(scores[1]):
@@ -199,7 +214,7 @@ def parse_calendar(frame: pd.DataFrame, file_name: str, tournament: str, season:
 
         rows.append({
             'tournament': tournament, 'season': season, 'level': level, 'group': group, 'team': team,
-            'day': day, 'date': date, 'loc': loc, 'rival': clean(record['rival']),
+            'day': day, 'date': date, 'loc': loc, 'rival': rival,
             'score_team': int(scores[0]) if scores[0] else None,
             'score_rival': int(scores[1]) if scores[1] else None
         })
@@ -292,6 +307,33 @@ def game_result(score_team: Optional[int], score_rival: Optional[int]) -> Option
     return 'lost' if score_team < score_rival else 'tied'
 
 
+def show_value(value: Any) -> str:
+    """
+    Write a stored or planned value of ``teams_games`` as it is shown in a change.
+
+    Parameters
+    ----------
+    value : Any
+        The value, possibly missing.
+
+    Returns
+    -------
+    str
+        ``vacío`` for a missing value, a date as ``YYYY-MM-DD``, a whole number without decimals and anything
+        else as text.
+    """
+    value = missing_value(value)
+    if value is None:
+        return 'vacío'
+    if isinstance(value, (pd.Timestamp, datetime.date)):
+        return pd.Timestamp(value).strftime('%Y-%m-%d')
+    if isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(value, bool) \
+            and float(value).is_integer():
+        return str(int(value))
+
+    return str(value)
+
+
 def build_plan(sheet: pd.DataFrame, calendar: pd.DataFrame, competitions: pd.DataFrame, teams: pd.DataFrame,
                links: pd.DataFrame, games: pd.DataFrame) -> dict[str, Any]:
     """
@@ -316,7 +358,15 @@ def build_plan(sheet: pd.DataFrame, calendar: pd.DataFrame, competitions: pd.Dat
     -------
     dict
         ``competitions``, ``teams``, ``competitions_teams`` and ``teams_games`` with the columns of their
-        models and only the rows to write, plus ``warnings``, a list of texts.
+        models and only the rows to write (new and changed games together in ``teams_games``), plus
+        ``changes``, one text per stored game that changes, and ``warnings``, a list of texts.
+
+    Raises
+    ------
+    ReferenceFileError
+        If a calendar names a team that is not in the tab of its competition.
+    ValueError
+        If a team name of the sheet matches more than one stored team.
     """
     warnings: list[str] = []
 
@@ -338,7 +388,16 @@ def build_plan(sheet: pd.DataFrame, calendar: pd.DataFrame, competitions: pd.Dat
                                      'group': int(row.group), 'instat_alias': None})
             next_competition += 1
 
-    # Teams, by exact name; existing ones are never modified.
+    # Teams, by exact name; existing ones are never modified, and a name stored twice stops the plan.
+    stored_ids: dict[str, list[int]] = {}
+    for record in teams.to_dict('records'):
+        if missing_value(record['name']) is not None:
+            stored_ids.setdefault(record['name'], []).append(int(record['id']))
+    for name in dict.fromkeys(sheet['name']):
+        ids = sorted(stored_ids.get(name, []))
+        if len(ids) > 1:
+            raise ValueError(f'El equipo {name} está repetido en la base de datos '
+                             f'(id {", ".join(map(str, ids))}): corrige la tabla antes de seguir')
     existing_teams = {record['name']: record for record in teams.to_dict('records')
                       if missing_value(record['name']) is not None}
     team_ids: dict[str, int] = {name: int(record['id']) for name, record in existing_teams.items()}
@@ -382,6 +441,7 @@ def build_plan(sheet: pd.DataFrame, calendar: pd.DataFrame, competitions: pd.Dat
                       if all(missing_value(record[field]) is not None for field in ('competition_id', 'team_id', 'day'))}
     next_game = next_id(games)
     plan_games: list[dict[str, Any]] = []
+    changes: list[str] = []
     for row in calendar.itertuples():
         competition_key = (row.tournament, int(row.season), int(row.level), int(row.group))
         sheet_codes = codes.get(competition_key, {})
@@ -415,18 +475,20 @@ def build_plan(sheet: pd.DataFrame, calendar: pd.DataFrame, competitions: pd.Dat
                     new_game[field] = missing_value(existing[field])
                     if new_game[field] is None and field == 'date':
                         new_game[field] = pd.NaT
-            changed = False
-            for field in ('date', 'loc', 'team_rival_id', 'score_team', 'score_rival', 'result'):
+            differences: list[str] = []
+            for field in CHANGE_COLUMNS:
                 old, new = missing_value(existing[field]), missing_value(new_game[field])
                 if field == 'date' and old is not None and new is not None:
                     old, new = pd.Timestamp(old), pd.Timestamp(new)
                 elif field in ('team_rival_id', 'score_team', 'score_rival') and old is not None and new is not None:
                     old, new = int(old), int(new)
                 if old != new:
-                    changed = True
-            if not changed:
+                    differences.append(f'{field} {show_value(old)} → {show_value(new)}')
+            if not differences:
                 continue
             new_game['id'] = int(existing['id'])
+            changes.append(f'{row.tournament}-{row.season}-{row.level}-{row.group} {row.team} jornada {int(row.day)}: '
+                           + ', '.join(differences))
         plan_games.append(new_game)
 
     return {
@@ -434,6 +496,7 @@ def build_plan(sheet: pd.DataFrame, calendar: pd.DataFrame, competitions: pd.Dat
         'teams': pd.DataFrame(new_teams, columns=list(models.Teams.meta)),
         'competitions_teams': pd.DataFrame(new_links, columns=list(models.CompetitionsTeams.meta)),
         'teams_games': pd.DataFrame(plan_games, columns=list(models.TeamsGames.meta)),
+        'changes': changes,
         'warnings': warnings
     }
 
@@ -450,7 +513,8 @@ def describe_plan(plan: dict[str, Any]) -> list[str]:
     Returns
     -------
     list[str]
-        One line per table and one per warning, in Spanish.
+        One line per table (games split into new and changed), one per changed game and one per warning, in
+        Spanish.
     """
     competitions = [f'{r.tournament}-{r.season}-{r.level}-{r.group}' for r in plan['competitions'].itertuples()]
     new_teams = plan['teams']['name'].tolist()
@@ -463,7 +527,9 @@ def describe_plan(plan: dict[str, Any]) -> list[str]:
         line('Competiciones nuevas', len(competitions), competitions),
         line('Equipos nuevos', len(new_teams), new_teams),
         f'Enlaces competición-equipo nuevos: {len(plan["competitions_teams"])}',
-        f'Partidos nuevos o cambiados: {len(plan["teams_games"])}'
+        f'Partidos nuevos: {len(plan["teams_games"]) - len(plan["changes"])}',
+        f'Partidos cambiados: {len(plan["changes"])}'
     ]
 
-    return lines + [f'Aviso: {warning}' for warning in plan['warnings']]
+    return (lines + [f'Cambio: {change}' for change in plan['changes']]
+            + [f'Aviso: {warning}' for warning in plan['warnings']])

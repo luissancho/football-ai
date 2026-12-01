@@ -13,6 +13,9 @@ class Reference(Job):
     """
 
     def __init__(self):
+        """
+        Build the job with no lines shown yet.
+        """
         super().__init__()
 
         self.lines: list[str] = []
@@ -32,7 +35,12 @@ class Reference(Job):
 
     def write_frame(self, model: models.Model, frame: pd.DataFrame) -> None:
         """
-        Upsert a frame into the table of ``model``, in the same sequence as ``Pipeline.upsert_task``.
+        Upsert a frame into the table of ``model`` with one statement, never through the stage area.
+
+        The frame is formatted as ``Pipeline.run`` formats a target and handed to ``model.upsert`` as data, which
+        sends ``INSERT INTO <table> ("<columns>") VALUES … ON CONFLICT ("id") DO UPDATE SET …`` whether the
+        adapter has a stage area or not: no ``COPY``, no clone of the table and no ``DELETE``. The table needs a
+        unique index on ``id``.
 
         Parameters
         ----------
@@ -43,26 +51,32 @@ class Reference(Job):
         """
         data = model.format_data(frame, int_type='nullable', bin_type='nullable', obj_type='json', sort=True)
 
-        if model.stage:
-            model.stage_write(data)
-            model.upsert()
-            model.stage_clean()
-        else:
-            model.upsert(data)
+        model.upsert(data)
 
     def run(self, key: str = None, apply: bool = False, **kwargs) -> None:
         """
         Show the plan of reference rows missing for a season and, with ``apply``, write it.
+
+        With ``apply`` the sequences of ``competitions``, ``teams`` and ``teams_games`` are reset after writing,
+        and also when there is nothing to write, so that a run that failed before resetting them is mended by the
+        next one.
 
         Parameters
         ----------
         key : str
             Season key, ``<tournament>-<season>``, for example ``es-2627``.
         apply : bool
-            Write the plan; without it nothing is written.
+            ``True`` writes the plan; ``False`` (the default) only shows it.
+
+        Raises
+        ------
+        ValueError
+            If ``key`` is missing or ``apply`` is not a boolean, before anything is read.
         """
         if not key:
             raise ValueError('Falta el parámetro "key" (<torneo>-<temporada>), por ejemplo es-2627')
+        if apply is not True and apply is not False:
+            raise ValueError('El parámetro "apply" debe ser true o false')
 
         self.lines = []
         sheet = reference.read_competitions_teams(self.app.data, key)
@@ -78,6 +92,8 @@ class Reference(Job):
 
         names = ('competitions', 'teams', 'competitions_teams', 'teams_games')
         if all(len(plan[name]) == 0 for name in names):
+            if apply:
+                self.reset_sequences()
             self.show('No hay nada que escribir')
             return
         if not apply:
@@ -97,7 +113,13 @@ class Reference(Job):
         if len(plan['teams_games']) > 0:
             self.write_frame(models.TeamsGames(), plan['teams_games'])
 
-        for model in (models.Competitions(), models.Teams(), models.TeamsGames()):
-            model.reset_autokey()
+        self.reset_sequences()
 
         self.show('Plan aplicado')
+
+    def reset_sequences(self) -> None:
+        """
+        Reset the sequences of ``competitions``, ``teams`` and ``teams_games``, in that order, to their highest ``id``.
+        """
+        for model in (models.Competitions(), models.Teams(), models.TeamsGames()):
+            model.reset_autokey()
