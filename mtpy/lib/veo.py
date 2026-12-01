@@ -832,8 +832,278 @@ def _fouls(rows: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(records, columns=BUILDER_COLUMNS)
 
 
+DISPUTE_ACTIONS = ['duel', 'dribble', 'dribble_target', 'tackle', 'tackle_target']
+DISPUTE_COUNTERPARTS = {'tackle': 'tackle_target', 'tackle_target': 'tackle', 'dribble': 'dribble_target',
+                        'dribble_target': 'dribble'}
+DISPUTE_SPECIFICITY = {'tackle': 0, 'dribble': 0, 'tackle_target': 1, 'dribble_target': 1, 'duel': 2}
+DISPUTE_ROLES = {'tackle': 'tackle', 'dribble': 'dribble', 'tackle_target': 'dribble', 'dribble_target': 'tackle'}
+DISPUTE_OPPOSITE = {'tackle': 'dribble', 'dribble': 'tackle'}
+BALL_WON_ACTIONS = ['interception', 'possession', 'loose', 'save']
+
+
+def _player(row: tuple) -> tuple[float | None, float | None]:
+    """Identify the player of a row by team and shirt number.
+
+    Parameters
+    ----------
+    row : tuple
+        A row of the actions (a named tuple from ``itertuples`` or a ``pd.Series``).
+
+    Returns
+    -------
+    tuple[float | None, float | None]
+        ``(team_id, num)`` with ``None`` for a missing value, so that two keys compare equal when both are missing.
+    """
+    return (None if pd.isna(row.team_id) else row.team_id, None if pd.isna(row.num) else row.num)
+
+
+def _success(team_after: float, team_id: float) -> float:
+    """Tell whether a team keeps the ball, given the team that has it afterwards.
+
+    Parameters
+    ----------
+    team_after : float
+        Team that has the ball after the action, as ``_ball_after`` gives it (``NaN`` when it cannot be known).
+    team_id : float
+        Team of the player whose event it is.
+
+    Returns
+    -------
+    float
+        1 if both are known and equal, 0 if both are known and differ, else ``NaN``.
+    """
+    if pd.isna(team_after) or pd.isna(team_id):
+        return math.nan
+    return float(team_after == team_id)
+
+
+def _pair_players(group: pd.DataFrame) -> list[list[tuple]]:
+    """Split the players of the dispute rows of one ``event_id`` into disputes of one or two players.
+
+    Players (``_player``) are paired one of each team, walking the rows by ``action_id``: first through a pair of
+    rows (a ``tackle`` with a rival ``tackle_target``, a ``dribble`` with a rival ``dribble_target``), then through
+    the ``duel`` rows of the players still free. A player left without a rival is a dispute of their own.
+
+    Parameters
+    ----------
+    group : pd.DataFrame
+        Rows of one ``event_id`` whose action is in ``DISPUTE_ACTIONS``, sorted by ``action_id``.
+
+    Returns
+    -------
+    list[list[tuple]]
+        One list per dispute with its one or two players, in the order of the first row of either of them.
+    """
+    partners = {}
+    for counterparts in (DISPUTE_COUNTERPARTS, {'duel': 'duel'}):
+        for row in group.itertuples(index=False):
+            player = _player(row)
+            if row.action not in counterparts or player in partners:
+                continue
+            mates = group[(group['action'] == counterparts[row.action]) & _rivals(group, row.team_id)]
+            for mate in mates.itertuples(index=False):
+                rival = _player(mate)
+                if rival not in partners:
+                    partners[player], partners[rival] = rival, player
+                    break
+    disputes, seen = [], set()
+    for row in group.itertuples(index=False):
+        player = _player(row)
+        if player in seen:
+            continue
+        together = [player, partners[player]] if player in partners else [player]
+        seen.update(together)
+        disputes.append(together)
+    return disputes
+
+
+def _dispute_roles(dispute: pd.DataFrame, players: list[tuple]) -> dict[tuple, str]:
+    """Give each player of a dispute their subtype: ``tackle``, ``dribble`` or ``duel``.
+
+    With a ``tackle`` row, its player is ``tackle`` and the other ``dribble``; else, with a ``dribble`` row, its
+    player is ``dribble`` and the other ``tackle``; else, with a ``*_target`` row, its player takes the side
+    opposite to the name (``dribble`` for a ``tackle_target``) and the other the remaining one; else both are
+    ``duel``. When a kind has several rows, the first one by ``action_id`` decides.
+
+    Parameters
+    ----------
+    dispute : pd.DataFrame
+        All the rows of the dispute, sorted by ``action_id``.
+    players : list[tuple]
+        Its one or two players (``_player`` keys).
+
+    Returns
+    -------
+    dict[tuple, str]
+        Subtype by player.
+    """
+    for kinds in (['tackle'], ['dribble'], ['tackle_target', 'dribble_target']):
+        tagged = dispute[dispute['action'].isin(kinds)]
+        if not tagged.empty:
+            first = tagged.iloc[0]
+            role = DISPUTE_ROLES[first['action']]
+            return {player: role if player == _player(first) else DISPUTE_OPPOSITE[role] for player in players}
+    return {player: 'duel' for player in players}
+
+
+def _disputes(rows: pd.DataFrame) -> pd.DataFrame:
+    """Build the ``duel`` events: one per player in a dispute, a tuple of two when the player has a rival.
+
+    In each ``event_id`` the rows in ``DISPUTE_ACTIONS`` are split into disputes by ``_pair_players``; all the rows
+    of the one or two players are one dispute, however many there are. Each player gives one event from their most
+    specific row (``tackle`` or ``dribble``, then ``*_target``, then ``duel``; ``DISPUTE_SPECIFICITY``), which
+    gives the ``action_id``, with the subtype of ``_dispute_roles``. The team that wins is the one ``_ball_after``
+    finds after the last row of the dispute: its player has ``success`` 1 and the rival 0, both empty when it
+    cannot be known. The outcome is ``out`` for both when an ``out_of_play`` ended the search; otherwise a winning
+    ``tackle`` is ``recovery`` and its rival ``loss``; anything else is empty. The main row of a tuple is the
+    winner's or, when unknown, the one with the lower ``action_id``; both rows take its ``action_id`` as
+    ``tuple_id``, and ``dnum`` is the rival's ``num``. A lone player is a tuple of their own, without ``dnum``.
+
+    Parameters
+    ----------
+    rows : pd.DataFrame
+        Actions of the game as builders receive them (see ``_prepare_rows``).
+
+    Returns
+    -------
+    pd.DataFrame
+        Columns ``BUILDER_COLUMNS``, one row per player and dispute; the destination is left empty (it is the
+        origin).
+    """
+    candidates = rows[rows['action'].isin(DISPUTE_ACTIONS)]
+    records = []
+    for event_id in candidates['event_id'].unique():
+        group = candidates[candidates['event_id'] == event_id]
+        owners = [_player(row) for row in group.itertuples(index=False)]
+        for players in _pair_players(group):
+            dispute = group[[owner in players for owner in owners]]
+            roles = _dispute_roles(dispute, players)
+            team_after, cut = _ball_after(rows, dispute['action_id'].max())
+            events = []
+            for player in players:
+                own = group[[owner == player for owner in owners]]
+                source = own.assign(_specificity=own['action'].map(DISPUTE_SPECIFICITY)).sort_values(
+                    ['_specificity', 'action_id'], kind='stable').iloc[0]
+                events.append({'player': player, 'role': roles[player], 'action_id': source['action_id'],
+                               'success': _success(team_after, source['team_id'])})
+            winners = [item for item in events if item['success'] == 1]
+            main = winners[0] if winners else min(events, key=lambda item: item['action_id'])
+            tackle_won = any(item['role'] == 'tackle' for item in winners)
+            for item in events:
+                rivals = [other for other in events if other is not item]
+                if cut == 'out_of_play':
+                    outcome = 'out'
+                elif tackle_won:
+                    outcome = 'recovery' if item['success'] == 1 else 'loss'
+                else:
+                    outcome = None
+                rival_num = rivals[0]['player'][1] if rivals else None
+                records.append({
+                    'action_id': item['action_id'], 'tuple_id': main['action_id'], 'event_type': 'duel',
+                    'event': item['role'], 'success': item['success'], 'outcome': outcome,
+                    'dnum': math.nan if rival_num is None else rival_num, 'dx': math.nan, 'dy': math.nan,
+                })
+    return pd.DataFrame(records, columns=BUILDER_COLUMNS)
+
+
+def _ball_won(rows: pd.DataFrame) -> pd.DataFrame:
+    """Build the ``interception`` and ``pickup`` events: at most one per player and ``event_id``.
+
+    The rows in ``BALL_WON_ACTIONS`` are grouped by ``event_id`` and player (``_player``). Some rows do not count:
+    a ``possession`` of a team with a completed ``pass`` whose ``dtsec`` lies ``RECEPTION_WINDOW_S`` or less from
+    it (the reception, already the destination of the pass), and a ``save`` with a rival ``shot`` in the
+    ``SAVE_WINDOW_S`` before it (already the outcome of the shot). A player whose ``interception`` belongs to a
+    ``pass`` of theirs in the same ``event_id`` already has their ``interception_pass`` event (``_passes``), so
+    none of their rows gives another. With the rows that count, the event is ``interception`` / ``interception``
+    from the first ``interception`` row if there is one, else ``pickup`` / ``pickup`` from the first row.
+    ``success`` comes from ``_ball_after`` after the player's last row of the group (counted or not): 1 if their
+    team has the ball, 0 if the rival has it, empty if it cannot be known. The outcome is ``out`` when an
+    ``out_of_play`` ended that search, else ``recovery`` (``posession`` in a ``pickup``) or ``loss``.
+
+    Parameters
+    ----------
+    rows : pd.DataFrame
+        Actions of the game as builders receive them (see ``_prepare_rows``).
+
+    Returns
+    -------
+    pd.DataFrame
+        Columns ``BUILDER_COLUMNS``, with ``tuple_id`` equal to ``action_id`` and the destination left empty.
+    """
+    passes = rows[rows['action'] == 'pass']
+    completed = passes[passes['outcome'] == 1]
+    shots = rows[rows['action'] == 'shot']
+
+    def absorbed(row: tuple) -> bool:
+        """Tell whether an ``interception`` row is part of a ``pass`` of the same player (see ``_passes``).
+
+        Parameters
+        ----------
+        row : tuple
+            A row of ``BALL_WON_ACTIONS`` (a named tuple from ``itertuples``).
+
+        Returns
+        -------
+        bool
+            ``True`` for an ``interception`` with ``num`` and a ``pass`` of the same team and ``num`` in its
+            ``event_id``.
+        """
+        return row.action == 'interception' and pd.notna(row.num) and bool(
+            ((passes['event_id'] == row.event_id) & (passes['team_id'] == row.team_id)
+             & (passes['num'] == row.num)).any())
+
+    def counts(row: tuple) -> bool:
+        """Tell whether a row counts towards a ball-won event.
+
+        Parameters
+        ----------
+        row : tuple
+            A row of ``BALL_WON_ACTIONS`` (a named tuple from ``itertuples``).
+
+        Returns
+        -------
+        bool
+            ``False`` for the reception of a completed pass and for the save that follows a shot, else ``True``.
+        """
+        if row.action == 'possession':
+            return not bool(((completed['team_id'] == row.team_id)
+                             & ((completed['dtsec'] - row.tsec).abs() <= RECEPTION_WINDOW_S + TIME_EPSILON_S)).any())
+        if row.action == 'save':
+            delay = row.tsec - shots['tsec']
+            return not bool((_rivals(shots, row.team_id) & (delay >= -TIME_EPSILON_S)
+                             & (delay <= SAVE_WINDOW_S + TIME_EPSILON_S)).any())
+        return True
+
+    groups = {}
+    for row in rows[rows['action'].isin(BALL_WON_ACTIONS)].itertuples(index=False):
+        groups.setdefault((row.event_id, _player(row)), []).append(row)
+    records = []
+    for group in groups.values():
+        counted = [row for row in group if counts(row)]
+        if not counted or any(absorbed(row) for row in group):
+            continue
+        interceptions = [row for row in counted if row.action == 'interception']
+        source = interceptions[0] if interceptions else counted[0]
+        name = 'interception' if interceptions else 'pickup'
+        team_after, cut = _ball_after(rows, group[-1].action_id)
+        success = _success(team_after, source.team_id)
+        if cut == 'out_of_play':
+            outcome = 'out'
+        elif pd.isna(success):
+            outcome = None
+        elif success == 1:
+            outcome = 'recovery' if interceptions else 'posession'
+        else:
+            outcome = 'loss'
+        records.append({
+            'action_id': source.action_id, 'tuple_id': source.action_id, 'event_type': name, 'event': name,
+            'success': success, 'outcome': outcome, 'dnum': math.nan, 'dx': math.nan, 'dy': math.nan,
+        })
+    return pd.DataFrame(records, columns=BUILDER_COLUMNS)
+
+
 # The builders, called in this order by ``build_events``; a new one is defined above and appended here.
-BUILDERS = [_passes, _shots, _fouls]
+BUILDERS = [_passes, _shots, _fouls, _disputes, _ball_won]
 
 
 def _typed_events(events: pd.DataFrame) -> pd.DataFrame:
@@ -864,8 +1134,9 @@ def _finish(events: pd.DataFrame, rows: pd.DataFrame) -> pd.DataFrame:
     Each event takes from its action (joined by ``action_id``) the keys, ``event_id``, team, player, time,
     ``action``, ``position``, ``num``, ``cx`` and ``cy``. An empty ``dx`` or ``dy`` becomes ``cx`` or ``cy`` (the
     destination is the origin). ``dst`` is the distance from origin to destination with one decimal and ``dadv``
-    is ``dx - cx``. ``sub_id`` numbers the events of each ``event_id`` by ``event_type`` in ``SUB_ORDER``, then the
-    main row of a tuple (``action_id == tuple_id``) first, then by ``action_id``.
+    is ``dx - cx``. ``sub_id`` numbers the events of each ``event_id`` by ``event_type`` in ``SUB_ORDER``, then by
+    ``tuple_id`` (the two rows of a tuple stay together), then the main row of the tuple (``action_id == tuple_id``)
+    first, then by ``action_id``.
 
     Parameters
     ----------
@@ -893,7 +1164,8 @@ def _finish(events: pd.DataFrame, rows: pd.DataFrame) -> pd.DataFrame:
     rank = data['event_type'].map({name: i for i, name in enumerate(SUB_ORDER)}).astype('float64')
     data['_rank'] = rank.fillna(len(SUB_ORDER))
     data['_partner'] = data['action_id'] != data['tuple_id']
-    data = data.sort_values(['event_id', '_rank', '_partner', 'action_id'], kind='stable').reset_index(drop=True)
+    data = data.sort_values(['event_id', '_rank', 'tuple_id', '_partner', 'action_id'],
+                            kind='stable').reset_index(drop=True)
     data['sub_id'] = data.groupby('event_id').cumcount() + 1
     return _typed_events(data)
 

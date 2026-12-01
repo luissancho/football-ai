@@ -361,3 +361,115 @@ def test_only_the_last_shot_before_a_goal_is_the_goal():
     ))
     assert pd.isna(event(events, 1).outcome) and (event(events, 2).success, event(events, 2).outcome) == (1, 'goal')
     assert (events.event_type == 'shot').sum() == 2
+
+
+RIVAL = {'team_id': 2, 'num': 4}
+OWN_NEXT = {'action': 'pass', 'outcome': 1, 'tsec': 12, 'dnum': 9, 'dx': 60, 'dy': 34, 'dtsec': 14}
+RIVAL_NEXT = {**OWN_NEXT, 'team_id': 2}
+OUT_NEXT = {'action': 'out_of_play', 'tsec': 12, 'cx': None, 'cy': None}
+
+
+def pair(events, *action_ids):
+    """Eventos de esas acciones, como lista de (event, success, outcome, tuple_id, dnum)."""
+    rows = events.set_index('action_id').loc[list(action_ids)]
+    return [tuple(None if pd.isna(v) else v for v in row) for row in rows[['event', 'success', 'outcome', 'tuple_id', 'dnum']].values]
+
+
+@pytest.mark.parametrize('first, second, after, expected', [
+    ('duel', 'duel', OWN_NEXT, [('duel', 1, None, 1, 4), ('duel', 0, None, 1, 8)]),
+    ('duel', 'duel', RIVAL_NEXT, [('duel', 0, None, 2, 4), ('duel', 1, None, 2, 8)]),
+    ('duel', 'duel', OUT_NEXT, [('duel', None, 'out', 1, 4), ('duel', None, 'out', 1, 8)]),
+    ('dribble', 'dribble_target', OWN_NEXT, [('dribble', 1, None, 1, 4), ('tackle', 0, None, 1, 8)]),
+    ('tackle_target', 'tackle', RIVAL_NEXT, [('dribble', 0, 'loss', 2, 4), ('tackle', 1, 'recovery', 2, 8)]),
+])
+def test_a_dispute_is_a_tuple_won_by_whoever_has_the_ball_next(first, second, after, expected):
+    """Las dos filas de una disputa comparten tupla; gana el equipo que tiene el balón después, si se sabe."""
+    events = veo.build_events(make_actions(
+        {'action': first, 'tsec': 10}, {'action': second, 'tsec': 10.03, **RIVAL}, after,
+    ))
+    assert pair(events, 1, 2) == expected and (events.event_type == 'duel').sum() == 2
+
+
+@pytest.mark.parametrize('extra', [
+    [{'action': 'dribble_target', 'tsec': 10, **RIVAL}],
+    [{'action': 'duel', 'tsec': 10}, {'action': 'duel', 'tsec': 10, **RIVAL}],
+    [{'action': 'dribble', 'tsec': 10}, {'action': 'dribble_target', 'tsec': 10, **RIVAL}],
+])
+def test_several_rows_about_the_same_two_players_are_one_dispute(extra):
+    """Veo describe a veces la misma disputa con varias filas: sale una sola tupla, con el subtipo más específico."""
+    events = veo.build_events(make_actions(
+        *extra, {'action': 'tackle_target', 'tsec': 10.05}, {'action': 'tackle', 'tsec': 10.08, **RIVAL}, RIVAL_NEXT,
+    ))
+    duels = events[events.event_type == 'duel']
+    assert sorted(zip(duels.team_id, duels.event, duels.success)) == [(1, 'dribble', 0), (2, 'tackle', 1)]
+    assert duels.tuple_id.nunique() == 1
+
+
+def test_the_same_shirt_number_on_both_sides_is_still_two_players():
+    """Dorsal 11 contra dorsal 11: se empareja por equipo y dorsal, no por dorsal."""
+    events = veo.build_events(make_actions(
+        {'action': 'dribble_target', 'team_id': 2, 'num': 11, 'tsec': 10}, {'action': 'tackle_target', 'num': 11, 'tsec': 10},
+        {'action': 'tackle', 'team_id': 2, 'num': 11, 'tsec': 10.03}, RIVAL_NEXT,
+    ))
+    duels = events[events.event_type == 'duel']
+    assert sorted(zip(duels.team_id, duels.num, duels.event, duels.dnum)) == [(1, 11, 'dribble', 11), (2, 11, 'tackle', 11)]
+
+
+@pytest.mark.parametrize('rows, expected', [
+    ([{'action': 'tackle_target', 'tsec': 10}], [(1, 'dribble')]),
+    ([{'action': 'dribble_target', 'tsec': 10}], [(1, 'tackle')]),
+    ([{'action': 'duel', 'tsec': 10}], [(1, 'duel')]),
+    ([{'action': 'duel', 'tsec': 10}, {'action': 'duel', 'tsec': 10.03, **RIVAL}, {'action': 'duel', 'tsec': 10.1, 'team_id': 2, 'num': 11}],
+     [(1, 'duel'), (2, 'duel'), (3, 'duel')]),
+])
+def test_rows_without_a_partner_are_events_on_their_own(rows, expected):
+    """Una fila sin pareja da el evento de su lado, sin rival; con tres jugadores sobra uno."""
+    events = veo.build_events(make_actions(*rows, OWN_NEXT))
+    duels = events[events.event_type == 'duel']
+    assert list(zip(duels.action_id, duels.event)) == expected
+    assert (duels.tuple_id == duels.action_id).sum() == (2 if len(rows) == 3 else 1)
+
+
+@pytest.mark.parametrize('rows, after, expected', [
+    (['interception', 'possession'], OWN_NEXT, ('interception', 'interception', 1, 'recovery')),
+    (['interception', 'possession'], RIVAL_NEXT, ('interception', 'interception', 0, 'loss')),
+    (['interception'], OUT_NEXT, ('interception', 'interception', None, 'out')),
+    (['possession', 'loose'], OWN_NEXT, ('pickup', 'pickup', 1, 'posession')),
+    (['possession', 'save', 'loose'], RIVAL_NEXT, ('pickup', 'pickup', 0, 'loss')),
+    (['possession'], OWN_NEXT, ('pickup', 'pickup', 1, 'posession')),
+    (['save'], OWN_NEXT, ('pickup', 'pickup', 1, 'posession')),
+    (['save', 'possession', 'interception'], OWN_NEXT, ('interception', 'interception', 1, 'recovery')),
+])
+def test_a_player_who_wins_the_ball_gives_one_event(rows, after, expected):
+    """Varias filas del mismo jugador en el mismo momento son un solo balón ganado, y manda la intercepción."""
+    events = veo.build_events(make_actions(*[{'action': action, 'tsec': 10} for action in rows], after))
+    won = events[events.event_type.isin(['interception', 'pickup'])]
+    assert len(won) == 1
+    row = won.iloc[0]
+    assert (row.event_type, row.event, None if pd.isna(row.success) else row.success, row.outcome) == expected
+
+
+def test_a_save_after_a_shot_and_a_reception_are_not_ball_won_events():
+    """La parada que sigue a un tiro y la recepción de un pase completado ya están contadas en otro evento."""
+    events = veo.build_events(make_actions(
+        {'action': 'pass', 'outcome': 1, 'tsec': 10, 'dnum': 9, 'dx': 60, 'dy': 34, 'dtsec': 12},
+        {'action': 'possession', 'num': 9, 'tsec': 12},
+        {'action': 'shot', 'num': 9, 'tsec': 13}, {'action': 'save', 'tsec': 14, **RIVAL},
+    ))
+    assert events.event_type.tolist() == ['pass', 'shot']
+
+
+def test_who_has_the_ball_next_does_not_cross_the_half_time():
+    """La última disputa de una parte no se decide con la primera jugada de la siguiente."""
+    events = veo.build_events(make_actions({'action': 'duel', 'tsec': 10}, {**OWN_NEXT, 'split': 1}))
+    assert pd.isna(event(events, 1).success)
+
+
+def test_a_player_whose_interception_is_a_pass_gets_no_pickup_at_the_same_moment():
+    """Quien intercepta y pasa a la vez ya tiene su `interception_pass`: su `possession` de ese momento no da un `pickup`."""
+    events = veo.build_events(make_actions(
+        {'action': 'interception', 'tsec': 10}, {'action': 'pass', 'outcome': 1, 'tsec': 10.02, 'dnum': 9, 'dx': 60,
+                                                 'dy': 34, 'dtsec': 12},
+        {'action': 'possession', 'tsec': 10.05},
+    ))
+    assert events.event.tolist() == ['interception_pass']
