@@ -2,11 +2,14 @@
 
 Sin base de datos ni red: las consultas se sustituyen y la web del club son las fichas sintéticas de `wp_samples`.
 """
+import types
+
 import pandas as pd
 import pytest
 
+from mtpy import jobs
 from mtpy.core.io import FileSystem
-from mtpy.lib import lineups, reference, wordpress
+from mtpy.lib import lineups, reference, utils, wordpress
 from mtpy.models import football as models
 from tests import wp_samples
 
@@ -189,3 +192,136 @@ def test_the_pairs_file_is_read_with_pasted_comments_and_checked(tmp_path):
         path.write_text(content)
         with pytest.raises(reference.ReferenceFileError, match=word):
             lineups.read_pairs(fs)
+
+
+WOMEN_TIMELINE = wp_samples.timeline(home=('SD Villaescusa Femenino', 'VIL', 3, []),
+                                     away=('CD Laredo Femenino', 'CDF', 4, []))
+
+
+@pytest.fixture
+def lineup_app(football_app, tmp_path, monkeypatch) -> types.SimpleNamespace:
+    """Parejas en `data/`, partido, web y tablas simulados, con las llamadas (`calls`) y las secuencias (`resets`)."""
+    calls = []
+    resets = []
+    tables = {'Players': PLAYERS, 'GamesPlayers': pd.DataFrame()}
+    timelines = {27302: WOMEN_TIMELINE, 26903: wp_samples.GAME_TIMELINE}
+    football_app.set('data', FileSystem(str(tmp_path)))
+
+    def write_pairs(text: str) -> None:
+        """Escribe `text` como `reference/players-wp.csv` de `data/`."""
+        (tmp_path / 'reference').mkdir(exist_ok=True)
+        (tmp_path / lineups.PAIRS_FILE).write_text(text)
+
+    def get_team_game(ckey: list, day: int, team: str) -> dict:
+        """El partido de prueba, con fecha."""
+        calls.append(('get_team_game', ckey, day, team))
+        return dict(GAME, date=pd.Timestamp('2026-11-21'))
+
+    def find_events(date: pd.Timestamp) -> list[dict]:
+        """Los dos partidos del club del día."""
+        calls.append(('find_events', date))
+        return [{'id': 27302}, {'id': 26903}]
+
+    def read_timeline(event_id: int) -> dict:
+        """La ficha de un partido del día."""
+        calls.append(('read_timeline', event_id))
+        return timelines[event_id]
+
+    def games_players(self, query: dict = None, formatted: bool = False) -> pd.DataFrame:
+        """Las filas guardadas, que el job solo pide para el partido 99."""
+        assert query == {'filters': ['game_id = 99']}
+        return tables['GamesPlayers']
+
+    monkeypatch.setattr(utils, 'get_team_game', get_team_game)
+    monkeypatch.setattr(wordpress, 'find_events', find_events)
+    monkeypatch.setattr(wordpress, 'read_timeline', read_timeline)
+    monkeypatch.setattr(models.Players, 'get_results',
+                        lambda self, query=None, formatted=False: tables['Players'])
+    monkeypatch.setattr(models.GamesPlayers, 'get_results', games_players)
+    monkeypatch.setattr(models.Model, 'reset_autokey', lambda self: resets.append(self.table))
+    return types.SimpleNamespace(db=football_app.db, data=football_app.data, calls=calls, resets=resets,
+                                 tables=tables, write_pairs=write_pairs)
+
+
+def test_the_job_is_a_reference_job_in_the_registry():
+    """El registro perezoso de `jobs` da las clases de los dos jobs, y `WpGamesPlayers` hereda de `Reference`."""
+    assert isinstance(jobs.WpGamesPlayers, type) and isinstance(jobs.Reference, type)
+    assert issubclass(jobs.WpGamesPlayers, jobs.Reference)
+
+
+def test_the_job_shows_the_plan_and_writes_nothing_without_apply(lineup_app):
+    """Sin `apply` el job lee la web, enseña el plan y no envía ninguna sentencia."""
+    job = jobs.WpGamesPlayers()
+    job.dispatch(game='es-2627-5-3-12-cdl')
+    assert lineup_app.db.statements == [] and lineup_app.resets == []
+    assert job.lines[0] == 'Partido de la web: 26903 (CD Bezana 1-2 CD Laredo)'
+    assert job.lines[-1] == 'No se ha escrito nada. Para aplicar el plan, repite con "apply": true'
+
+
+def test_the_job_writes_players_then_games_players_and_resets_the_sequence(lineup_app):
+    """Con `apply` y una pareja en el fichero: `UPDATE` de `wp_id`, jugadores nuevos, filas del partido y secuencia."""
+    lineup_app.write_pairs('wp_id,player_id\n17342,6\n')
+    job = jobs.WpGamesPlayers()
+    job.dispatch(game='es-2627-5-3-12-cdl', apply=True)
+    update, new_players, rows = lineup_app.db.statements
+    assert update == 'UPDATE football.players SET "wp_id" = 17342 WHERE "id" = 6'
+    assert new_players.startswith('INSERT INTO football.players ') and 'ON CONFLICT ("id")' in new_players
+    assert rows.startswith('INSERT INTO football.games_players ') and 'ON CONFLICT ("competition_id", "day", "game_id", "split", "num")' in rows
+    assert lineup_app.resets == ['football.players'] and job.lines[-1] == 'Plan aplicado'
+
+
+def test_rows_that_left_the_web_are_deleted_by_name(lineup_app):
+    """Las filas que sobran se borran con una sentencia que nombra el partido y cada dorsal."""
+    first = plan()['games_players']
+    lineup_app.tables['GamesPlayers'] = pd.concat([first, first.iloc[[0]].assign(num=77)], ignore_index=True)
+    job = jobs.WpGamesPlayers()
+    job.dispatch(game='es-2627-5-3-12-cdl', apply=True)
+    assert 'Filas de games_players que sobran: 1' in job.lines
+    assert lineup_app.db.statements[-1] == \
+        'DELETE FROM football.games_players WHERE "game_id" = 99 AND ("split", "num") IN ((0, 77))'
+    assert not any(statement.startswith('INSERT INTO football.games_players')
+                   for statement in lineup_app.db.statements)
+    assert lineup_app.resets == ['football.players'] and job.lines[-1] == 'Plan aplicado'
+
+
+def test_a_second_run_has_nothing_to_write(lineup_app):
+    """Con todo ya escrito, el job no envía ninguna escritura y lo dice."""
+    lineup_app.write_pairs('wp_id,player_id\n17342,6\n26881,  # Gael: alta\n')
+    jobs.WpGamesPlayers().dispatch(game='es-2627-5-3-12-cdl', apply=True)
+    assert len(lineup_app.db.statements) == 3                       # UPDATE, jugadores nuevos, filas del partido
+    first = plan(pairs=lineups.read_pairs(lineup_app.data))       # el plan que acaba de aplicar
+    assert len(first['new_players']) == 3                           # Rumenov, Fresno y el alta de Gael
+    players = PLAYERS.copy()
+    for row in first['wp_ids'].itertuples():
+        players.loc[players.id == row.id, 'wp_id'] = row.wp_id
+    lineup_app.tables['Players'] = pd.DataFrame(players.to_dict('records') + first['new_players'].to_dict('records'),
+                                                columns=list(models.Players.meta)).astype({'wp_id': 'Int64'})
+    lineup_app.tables['GamesPlayers'] = first['games_players']
+    lineup_app.db.statements.clear()
+    lineup_app.resets.clear()
+
+    dry = jobs.WpGamesPlayers()
+    dry.dispatch(game='es-2627-5-3-12-cdl')
+    assert lineup_app.resets == [] and dry.lines[-1] == 'No hay nada que escribir'
+    job = jobs.WpGamesPlayers()
+    job.dispatch(game='es-2627-5-3-12-cdl', apply=True)
+    assert lineup_app.db.statements == [] and job.lines[-1] == 'No hay nada que escribir'
+    assert lineup_app.resets == ['football.players']
+
+
+def test_an_explicit_event_skips_the_search_by_date(lineup_app):
+    """Con `event` se lee ese partido y no se buscan los del día."""
+    job = jobs.WpGamesPlayers()
+    job.dispatch(game='es-2627-5-3-12-cdl', event=26903)
+    assert [call[0] for call in lineup_app.calls] == ['get_team_game', 'read_timeline']
+    assert lineup_app.calls[-1] == ('read_timeline', 26903)
+    assert job.lines[0] == 'Partido de la web: 26903 (CD Bezana 1-2 CD Laredo)'
+
+
+@pytest.mark.parametrize('params, word', [({}, 'game'), ({'game': 'es-2627-5-3-12-cdl', 'apply': 'true'}, 'apply'),
+                                          ({'game': 'es-2627-5-3-12-cdl', 'event': 'x'}, 'event')])
+def test_bad_parameters_stop_the_job_before_reading(lineup_app, params, word):
+    """Un parámetro que falta o no tiene el tipo esperado para el job antes de leer la web o la base de datos."""
+    with pytest.raises(ValueError, match=word):
+        jobs.WpGamesPlayers().dispatch(**params)
+    assert lineup_app.calls == []
