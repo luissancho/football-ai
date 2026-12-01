@@ -102,20 +102,25 @@ def parse_source(raw: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
     Raises
     ------
     VeoError
-        If a column is missing, the file is empty, mixes matches, has an unknown team or an unknown period.
+        If a column is missing, the file is empty, a row has no ``matchId``, ``team``, ``periodId`` or
+        ``videoTimeMs``, or the file mixes matches, has an unknown team or an unknown period.
     """
     missing = [column for column in SOURCE_COLUMNS if column not in raw.columns]
     if missing:
         raise VeoError(f"Al fichero le faltan columnas: {', '.join(missing)}")
     if raw.empty:
         raise VeoError('El fichero no tiene ninguna fila')
-    matches = raw['matchId'].dropna().unique()
+    for column in ('matchId', 'team', 'periodId', 'videoTimeMs'):
+        empty = int(raw[column].isna().sum())
+        if empty:
+            raise VeoError(f"Hay {empty} {'fila' if empty == 1 else 'filas'} sin {column}")
+    matches = raw['matchId'].unique()
     if len(matches) > 1:
         raise VeoError(f'El fichero mezcla {len(matches)} partidos (matchId)')
-    unknown = sorted(set(raw['team'].dropna().unique()) - {'Own', 'Opponent'})
+    unknown = sorted(set(raw['team'].unique()) - {'Own', 'Opponent'})
     if unknown:
         raise VeoError(f"Equipo desconocido: {', '.join(map(str, unknown))}")
-    periods = sorted(set(raw['periodId'].dropna().unique()) - {1, 2})
+    periods = sorted(set(raw['periodId'].unique()) - {1, 2})
     if periods:
         raise VeoError(f"Hay filas de un periodo que no es 1 ni 2: {', '.join(map(str, periods))}")
 
@@ -251,6 +256,18 @@ def build_actions(df: pd.DataFrame, game: dict, teams: dict[int, str]) -> pd.Dat
     data = data.reset_index(drop=True)
 
     def number(column: str) -> pd.Series:
+        """Read a column of the sorted rows as ``float64``, with ``NaN`` for missing or non-numeric values.
+
+        Parameters
+        ----------
+        column : str
+            Column of ``data``.
+
+        Returns
+        -------
+        pd.Series
+            The values as floats, with the index of ``data``.
+        """
         return pd.to_numeric(data[column], errors='coerce').astype('float64')
 
     video_time_ms = number('video_time_ms')
@@ -451,8 +468,8 @@ def _restarts(rows: pd.DataFrame) -> pd.Series:
 def _assists(rows: pd.DataFrame) -> set[int]:
     """Find the passes that are the assist of a goal.
 
-    For each ``goal`` row with ``assist``, the last completed ``pass`` of its team before the goal whose ``num`` is
-    that ``assist``.
+    For each ``goal`` row with ``assist``, the last completed ``pass`` of its team and ``split`` before the goal
+    whose ``num`` is that ``assist``.
 
     Parameters
     ----------
@@ -467,8 +484,8 @@ def _assists(rows: pd.DataFrame) -> set[int]:
     completed = rows[(rows['action'] == 'pass') & (rows['outcome'] == 1)]
     found = set()
     for goal in rows[(rows['action'] == 'goal') & rows['assist'].notna()].itertuples(index=False):
-        candidates = completed[(completed['team_id'] == goal.team_id) & (completed['action_id'] < goal.action_id)
-                               & (completed['num'] == goal.assist)]
+        candidates = completed[(completed['team_id'] == goal.team_id) & (completed['split'] == goal.split)
+                               & (completed['action_id'] < goal.action_id) & (completed['num'] == goal.assist)]
         if not candidates.empty:
             found.add(int(candidates['action_id'].iloc[-1]))
     return found
@@ -564,10 +581,12 @@ def _next_spot(rows: pd.DataFrame, passed: tuple) -> tuple[float, float]:
     Returns
     -------
     tuple[float, float]
-        ``cx`` and ``cy`` of the next row of the same ``split`` with ``cx``, turned (``105 - cx``, ``68 - cy``) if
-        it belongs to the other team; ``NaN`` if there is none.
+        ``cx`` and ``cy`` of the next row of the same ``split`` and another ``event_id`` with ``cx`` (the rows of
+        the pass's own moment are not where the ball goes), turned (``105 - cx``, ``68 - cy``) if it belongs to the
+        other team; ``NaN`` if there is none.
     """
-    later = rows[(rows['split'] == passed.split) & (rows['action_id'] > passed.action_id) & rows['cx'].notna()]
+    later = rows[(rows['split'] == passed.split) & (rows['action_id'] > passed.action_id)
+                 & (rows['event_id'] != passed.event_id) & rows['cx'].notna()]
     if later.empty:
         return math.nan, math.nan
     spot = later.iloc[0]
@@ -683,8 +702,9 @@ def _rivals(rows: pd.DataFrame, team_id: float) -> pd.Series:
 def _scoring_shots(rows: pd.DataFrame) -> tuple[set[int], list[int]]:
     """Match each ``goal`` row with the shot that scored it.
 
-    The shots of a goal are those of its team and ``split`` that lie ``GOAL_WINDOW_S`` or less before it. The last
-    of them (by ``action_id``) is the goal; with none, the goal has no shot.
+    The shots of a goal are those of its team and ``split`` that lie ``GOAL_WINDOW_S`` or less before it. If one of
+    them has ``shot_outcome`` ``goal``, the goal is that shot (the last such one) and no other shot receives it;
+    otherwise the last of them (by ``action_id``) is the goal; with none, the goal has no shot.
 
     Parameters
     ----------
@@ -704,8 +724,10 @@ def _scoring_shots(rows: pd.DataFrame) -> tuple[set[int], list[int]]:
                        & (delay >= -TIME_EPSILON_S) & (delay <= GOAL_WINDOW_S + TIME_EPSILON_S)]
         if before.empty:
             alone.append(int(goal.action_id))
-        else:
-            scoring.add(int(before['action_id'].iloc[-1]))
+            continue
+        tagged = before[before['shot_outcome'] == 'goal']
+        scorer = tagged if not tagged.empty else before
+        scoring.add(int(scorer['action_id'].iloc[-1]))
     return scoring, alone
 
 
@@ -725,7 +747,7 @@ def _shot_ending(rows: pd.DataFrame, shot: tuple, scored: bool) -> tuple[float, 
     shot : tuple
         The ``shot`` row (a named tuple from ``itertuples``).
     scored : bool
-        Whether the shot is the last one of its team before a ``goal`` row (see ``_scoring_shots``).
+        Whether a ``goal`` row is given to this shot (see ``_scoring_shots``).
 
     Returns
     -------
@@ -756,8 +778,9 @@ def _shots(rows: pd.DataFrame) -> pd.DataFrame:
 
     A ``shot`` row is ``shot`` / ``shot``, or ``free_kick_shot`` or ``penalty_shot`` when ``_restarts`` gives it a
     ``free_kick`` or a ``penalty_kick`` (``SHOT_EVENTS``). Its destination is the centre of the goal
-    (``GOAL_CENTRE``) and ``success``, ``outcome`` and ``dnum`` come from ``_shot_ending``; the last shot of a team
-    before one of its ``goal`` rows is the goal even without ``shot_outcome`` (``_scoring_shots``). A ``goal`` row
+    (``GOAL_CENTRE``) and ``success``, ``outcome`` and ``dnum`` come from ``_shot_ending``; the shot that
+    ``_scoring_shots`` gives a ``goal`` row (the one tagged ``goal`` in the window, else the last shot of the team
+    before the goal) is the goal even without ``shot_outcome``. A ``goal`` row
     without a ``shot`` of its team and ``split`` in the ``GOAL_WINDOW_S`` before it is a ``shot`` / ``shot`` event
     with ``success`` 1 and outcome ``goal``, so that no goal is lost; it has no destination, and since Veo gives
     such rows no coordinates, ``_finish`` leaves ``dx``, ``dy``, ``dst`` and ``dadv`` empty. The other ``goal``

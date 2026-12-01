@@ -772,6 +772,11 @@ class CatapultSessions(Model):
 
 
 class VeoGamesActions(Model):
+    """
+    Source model of a Veo events CSV: its 25 columns under the own names of ``mtpy.lib.veo.SOURCE_COLUMNS``.
+
+    It has no table; the order of the keys is that of ``SOURCE_COLUMNS``.
+    """
 
     meta = {
         'veo_id': 'str',

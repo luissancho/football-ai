@@ -804,6 +804,11 @@ class InstatGamesPlays(Model):
 
 
 class VeoGamesActions(Model):
+    """
+    Table ``football.veo_games_actions``: one row per row of a Veo events CSV, translated to the own frame.
+
+    ``x`` and ``z`` are Veo's coordinates as they come (four decimals on a 0 to 1 scale), so they keep five decimals.
+    """
 
     table = 'football.veo_games_actions'
 
@@ -833,8 +838,8 @@ class VeoGamesActions(Model):
             'team_id': ['int', 3],
             'position': ['str', 3],
             'num': ['int', 1],
-            'x': 'num',
-            'z': 'num',
+            'x': ['num', [8, 5]],
+            'z': ['num', [8, 5]],
             'cx': 'num',
             'cy': 'num'
         },
@@ -856,6 +861,9 @@ class VeoGamesActions(Model):
     }
 
     def __init__(self):
+        """
+        Merge the sections of ``meta_sections`` into ``meta`` and build the model.
+        """
         # Merge meta field descriptions into a single dictionary
         self.meta = {k: v for _, d in self.meta_sections.items() for k, v in d.items()}
 
@@ -863,6 +871,9 @@ class VeoGamesActions(Model):
 
 
 class VeoGamesEvents(Model):
+    """
+    Table ``football.veo_games_events``: the events built from the Veo actions of a game, in the Instat event model.
+    """
 
     table = 'football.veo_games_events'
 
@@ -912,6 +923,9 @@ class VeoGamesEvents(Model):
     }
 
     def __init__(self):
+        """
+        Merge the sections of ``meta_sections`` into ``meta`` and build the model.
+        """
         # Merge meta field descriptions into a single dictionary
         self.meta = {k: v for _, d in self.meta_sections.items() for k, v in d.items()}
 

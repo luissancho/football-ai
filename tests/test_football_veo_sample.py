@@ -51,7 +51,8 @@ def test_the_real_match_keeps_the_model_consistent(match):
     """Cada pase de Veo da un evento, las tuplas tienen dos filas de equipos distintos y no hay claves repetidas."""
     _, actions, events = match
     passes = events[events.action == 'pass']
-    assert len(passes) == 956 and set(passes.event_type) <= {'pass', 'interception'}
+    assert len(passes) == 956 == (actions.action == 'pass').sum()
+    assert set(passes.event_type) <= {'pass', 'interception'}
     assert not events.duplicated(['event_id', 'sub_id']).any() and not events.duplicated('action_id').any()
     tuples = events.groupby('tuple_id').team_id.agg(['size', 'nunique'])
     assert tuples['size'].max() == 2 and (tuples[tuples['size'] == 2]['nunique'] == 2).all()

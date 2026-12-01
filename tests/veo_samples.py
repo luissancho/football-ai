@@ -2,7 +2,7 @@
 import numpy as np
 import pandas as pd
 
-from mtpy.lib.veo import ACTION_COLUMNS, group_events
+from mtpy.lib.veo import ACTION_COLUMNS, ACTION_TEXT_COLUMNS, group_events
 
 GAME = {'competition_id': 3, 'day': 12, 'id': 99, 'team_id': 1, 'team_rival_id': 2, 'loc': 'away',
         'score_team': 3, 'score_rival': 1}
@@ -76,7 +76,6 @@ def match_rows(*extra: dict) -> pd.DataFrame:
 
 ACTION_INTEGER_COLUMNS = ['competition_id', 'day', 'game_id', 'event_id', 'action_id', 'split', 'minute', 'second',
                           'outcome', 'team_id', 'num', 'dnum', 'assist']
-ACTION_TEXT_COLUMNS = ['veo_id', 'team', 'player', 'action', 'position', 'shot_outcome']
 
 
 def make_actions(*rows: dict) -> pd.DataFrame:

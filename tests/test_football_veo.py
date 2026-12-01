@@ -48,6 +48,39 @@ def test_parse_source_rejects_a_file_it_cannot_trust(change, word):
         veo.parse_source(change(veo_rows({}, {})))
 
 
+@pytest.mark.parametrize('column', ['matchId', 'team', 'periodId', 'videoTimeMs'])
+def test_parse_source_rejects_rows_without_match_team_period_or_video_time(column):
+    """Una fila sin `matchId`, `team`, `periodId` o `videoTimeMs` hace fallar el fichero nombrando la columna y cuántas filas."""
+    raw = veo_rows({}, {}, {})
+    raw.loc[1, column] = float('nan')
+    with pytest.raises(veo.VeoError, match=f'Hay 1 fila sin {column}$'):
+        veo.parse_source(raw)
+    raw.loc[2, column] = float('nan')
+    with pytest.raises(veo.VeoError, match=f'Hay 2 filas sin {column}$'):
+        veo.parse_source(raw)
+
+
+def test_x_and_z_keep_the_decimals_of_the_csv(fresh_app):
+    """La tabla declara `x` y `z` con cinco decimales y el formateo del pipeline no redondea los cuatro del CSV."""
+    from mtpy.core.dal.PostgreSQL import PostgreSQL
+    from tests.conftest import RecordingAdapter
+
+    fresh_app.set('db', RecordingAdapter())
+    target, source_model = models.VeoGamesActions(), sources.VeoGamesActions()
+    assert target.meta['x']['length'] == target.meta['z']['length'] == [8, 5]
+    fresh_app.db.data_types = PostgreSQL.data_types
+    ddl = fresh_app.db.build_create_query(target.table, target.meta, key=target.key)
+    assert '"x" DECIMAL(8, 5) NULL' in ddl and '"z" DECIMAL(8, 5) NULL' in ddl
+
+    raw = match_rows()
+    raw.loc[1, ['x', 'z']] = [0.6123, 0.2571]    # el pase
+    source = source_model.format_data(veo.parse_source(raw)[0], int_type='nullable', bin_type='nullable')
+    actions = target.format_data(veo.build_actions(source, GAME, TEAM_NAMES), int_type='nullable', bin_type='nullable',
+                                 obj_type='json', sort=True)
+    passed = actions[actions.action == 'pass'].iloc[0]
+    assert (passed.x, passed.z) == (0.6123, 0.2571)
+
+
 def test_attack_direction_comes_from_the_rows_next_to_each_goal_line():
     """Saques de puerta y paradas están junto a la portería propia y los tiros junto a la rival."""
     df, _ = veo.parse_source(veo_rows(
@@ -223,6 +256,27 @@ def test_a_pass_without_receiver_ends_where_the_ball_is_next_seen():
     assert (passed.dx, passed.dy, passed.dadv) == (85, -0.5, 35) and pd.isna(passed.dnum)
 
 
+def test_a_pass_without_receiver_does_not_end_at_a_row_of_its_own_moment():
+    """El destino de un pase sin receptor no sale de una fila de su mismo momento, sino de la siguiente jugada."""
+    events = veo.build_events(make_actions(
+        {'action': 'pass', 'outcome': 0, 'tsec': 10, 'cx': 50, 'cy': 10},
+        {'action': 'duel', 'team_id': 2, 'num': 4, 'tsec': 10.05, 'cx': 54, 'cy': 58},
+        {'action': 'possession', 'team_id': 2, 'num': 5, 'tsec': 13, 'cx': 30, 'cy': 40},
+    ))
+    passed = event(events, 1)
+    assert (passed.dx, passed.dy) == (75, 28)
+
+
+def test_an_assist_is_looked_for_only_in_the_half_of_the_goal():
+    """El pase de gol se busca en la misma parte que el gol: un pase del mismo dorsal en la otra parte no es asistencia."""
+    events = veo.build_events(make_actions(
+        {'action': 'pass', 'num': 7, 'outcome': 1, 'tsec': 10, 'dnum': 9, 'dx': 60, 'dy': 34, 'dtsec': 12},
+        {'action': 'shot', 'num': 9, 'tsec': 3000, 'split': 1, 'outcome': 1, 'shot_outcome': 'goal'},
+        {'action': 'goal', 'num': 9, 'tsec': 3000.5, 'split': 1, 'assist': 7, 'cx': None, 'cy': None},
+    ))
+    assert event(events, 1).outcome == 'completed'
+
+
 def test_a_pass_that_is_also_an_interception_is_one_event():
     """El mismo jugador intercepta y pasa en el mismo momento: un `interception_pass` con el éxito del pase."""
     events = veo.build_events(make_actions(
@@ -361,6 +415,16 @@ def test_only_the_last_shot_before_a_goal_is_the_goal():
     ))
     assert pd.isna(event(events, 1).outcome) and (event(events, 2).success, event(events, 2).outcome) == (1, 'goal')
     assert (events.event_type == 'shot').sum() == 2
+
+
+def test_a_goal_row_belongs_to_the_shot_tagged_as_goal():
+    """Con un tiro marcado como gol y otro sin marcar antes de la fila `goal`, el gol es solo el marcado."""
+    events = veo.build_events(make_actions(
+        {'action': 'shot', 'tsec': 10, 'outcome': 1, 'shot_outcome': 'goal'}, {'action': 'shot', 'tsec': 11},
+        {'action': 'goal', 'tsec': 12, 'num': None, 'cx': None, 'cy': None},
+    ))
+    goals = events[events.outcome == 'goal']
+    assert goals.action_id.tolist() == [1] and pd.isna(event(events, 2).outcome)
 
 
 RIVAL = {'team_id': 2, 'num': 4}
