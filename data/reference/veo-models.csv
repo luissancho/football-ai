@@ -6,7 +6,7 @@ Actions,4,FootballOutOfPlay,out_of_play,,sum,pos,1,Out of play,Balón fuera
 Actions,5,FootballThrowIn,throw_in,,sum,pos,1,Throw-in,Saque de banda
 Actions,6,interception,interception,interception,sum,pos,1,Interception,Intercepción
 Actions,7,tackle,tackle,duel,sum,pos,1,Tackle,Entrada
-Actions,8,FootballTackleTarget,tackle_target,duel,sum,pos,1,Tackle target,Entrada recibida
+Actions,8,tackle_target,tackle_target,duel,sum,pos,1,Tackle target,Entrada recibida
 Actions,9,dribble_target,dribble_target,duel,sum,pos,1,Dribble target,Regate recibido
 Actions,10,FootballFoul,foul,foul,sum,neg,1,Foul,Falta
 Actions,11,dribble,dribble,duel,sum,pos,1,Dribble,Regate

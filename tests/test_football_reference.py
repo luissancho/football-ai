@@ -319,6 +319,11 @@ def test_veo_models_file_names_the_whole_vocabulary(fresh_app):
     assert names['Outcomes'] == ['completed', 'loss', 'interception', 'out', 'foul', 'shot', 'goal', 'recovery',
                                  'posession', 'saved', 'wide', 'penalty']
     assert list(rows.columns) == reference.VEO_MODELS_COLUMNS
+    veo_types = {'pass', 'possession', 'duel', 'FootballOutOfPlay', 'FootballThrowIn', 'interception', 'tackle',
+                 'tackle_target', 'dribble_target', 'FootballFoul', 'dribble', 'FootballGoalKick', 'foul_target',
+                 'FootballFreeKick', 'FootballShot', 'loose', 'save', 'FootballKickOff', 'FootballCornerKick',
+                 'FootballGoal', 'FootballPenaltyKick'}
+    assert set(rows.loc[rows['model'] == 'Actions', 'source']) == veo_types
     assert rows.loc[rows['name'].isin(['foul', 'penalty', 'loss', 'out', 'wide']), 'sign'].eq('neg').all()
 
 
