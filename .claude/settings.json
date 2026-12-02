@@ -1,5 +1,14 @@
 {
   "permissions": {
+    "allow": [
+      "Bash(git status *)",
+      "Bash(git diff *)",
+      "Bash(git log *)",
+      "Bash(git show *)",
+      "Bash(git ls-files *)",
+      "Bash(python -m compileall *)",
+      "Bash(echo \"exit=$?\")"
+    ],
     "deny": [
       "Read(./.env)",
       "Read(./deploy/*.env)",
@@ -14,13 +23,8 @@
       "Bash(python worker.py *)",
       "Bash(python3 worker.py *)"
     ],
-    "allow": [
-      "Bash(git status *)",
-      "Bash(git diff *)",
-      "Bash(git log *)",
-      "Bash(git show *)",
-      "Bash(git ls-files *)",
-      "Bash(python -m compileall *)"
+    "additionalDirectories": [
+      "/tmp"
     ]
   }
 }
