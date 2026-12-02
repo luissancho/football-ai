@@ -591,16 +591,54 @@ def _plays_events(events: pd.DataFrame, plays: pd.DataFrame, team_id: int, recov
     -------
     pd.DataFrame
         One row of `events` per loss or recovery, in the order of the plays, with their index (which must not
-        repeat labels). A play without an event of the team gives no row.
+        repeat labels). A loss whose play has no event of the team (a lone restart that the rival wins at once)
+        gives a row built from the play (`_play_row`), labelled `-play_id`; a recovery always has the event that
+        opens its play.
     """
     neighbours = _neighbour_plays(plays)
     own = neighbours[_as_key(neighbours['team_id']) == team_id]
     ends = own['previous_end'] if recovered else own['end']
-    chosen = own.loc[ends == 'rival', 'play_id']
+    chosen = own[ends == 'rival']
     picked = []
-    for play_id in chosen:
-        picked.extend(_play_event(events, int(play_id), team_id, last=not recovered).index)
-    return events.loc[picked]
+    built = {}
+    for play in chosen.itertuples(index=False):
+        found = _play_event(events, int(play.play_id), team_id, last=not recovered).index
+        if len(found):
+            picked.extend(found)
+        else:
+            picked.append(-int(play.play_id))
+            built[-int(play.play_id)] = play
+    out = events.reindex(picked)
+    for row_label, play in built.items():
+        _play_row(out, row_label, play)
+    return out
+
+
+def _play_row(out: pd.DataFrame, row_label: int, play: tuple) -> None:
+    """
+    Fill the row of a loss that has no event of its team with what its play says.
+
+    Parameters
+    ----------
+    out : pd.DataFrame
+        Losses, with an empty row labelled `row_label`; changed in place.
+    row_label : int
+        Label of that row.
+    play : tuple
+        The play (a named tuple of `_neighbour_plays`).
+
+    Returns
+    -------
+    None
+        `play_id`, `team_id`, `team`, `split` and `minute` come from the play, `tsec` is its `tsec_start` and
+        `event` its `restart` (empty if none); the other columns stay empty, so the row has no number, no position
+        and no place to draw.
+    """
+    values = {'play_id': play.play_id, 'team_id': play.team_id, 'team': play.team, 'split': play.split,
+              'minute': play.minute, 'tsec': play.tsec_start, 'event': play.restart}
+    for column, value in values.items():
+        if column in out and value is not None and not pd.isna(value):
+            out.loc[row_label, column] = value
 
 
 def losses(events: pd.DataFrame, plays: pd.DataFrame, team_id: int) -> pd.DataFrame:
@@ -608,7 +646,9 @@ def losses(events: pd.DataFrame, plays: pd.DataFrame, team_id: int) -> pd.DataFr
     Event of each loss of the ball of a team, deduced from the plays.
 
     A loss is a play of the team that ends with `end` = `rival`; its event is the last event of the team in it.
-    Each loss of a team is a recovery of the other (`recoveries`).
+    A play with no event of the team (a lone restart that the rival wins at once) is a loss too, with a row built
+    from the play: `play_id`, `team_id`, `team`, `split`, `minute`, `tsec` (the play's `tsec_start`) and `event`
+    (its `restart`), and every other column empty. Each loss of a team is a recovery of the other (`recoveries`).
 
     Parameters
     ----------
@@ -622,7 +662,8 @@ def losses(events: pd.DataFrame, plays: pd.DataFrame, team_id: int) -> pd.DataFr
     Returns
     -------
     pd.DataFrame
-        One row of `events` per loss, in the order of the plays, with their index.
+        One row per loss, in the order of the plays: the rows of `events` with their index, and those built from a
+        play labelled `-play_id`.
     """
     return _plays_events(events, plays, team_id, recovered=False)
 
@@ -865,7 +906,9 @@ def loss_contexts(events: pd.DataFrame, plays: pd.DataFrame, team_id: int, own_h
     team_id : int
         Team to take; the rows of its rival are passed through `flip`.
     own_half : bool
-        Keep only the losses whose event starts in the team's own half (`cx` < `HALF_LINE`).
+        Keep only the losses whose event starts in the team's own half (`cx` < `HALF_LINE`). A loss without an
+        event of the team has no `cx`, so it is kept only when this is False; its context is its play (with no
+        event of the team) and the next one, with nothing highlighted.
 
     Returns
     -------

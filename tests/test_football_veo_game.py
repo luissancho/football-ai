@@ -297,6 +297,44 @@ def test_losses_and_recoveries_include_intercepted_passes_and_won_loose_balls():
     assert recoveries.index.tolist() == [2, 6] and recoveries['outcome'].tolist()[1] == 'posession'
 
 
+def lone_restart_game() -> tuple[pd.DataFrame, pd.DataFrame]:
+    """A game in which a lone throw-in of team 1 at minute 1 is won at once by team 2, with no event of team 1."""
+    return plays_of(
+        pass_by(2, num=5, tsec=60),
+        {'team_id': 1, 'action': 'throw_in', 'tsec': 70, 'cx': 40},
+        {'team_id': 2, 'num': 7, 'event_type': 'interception', 'success': 1, 'cx': 60, 'tsec': 75},
+        {'team_id': 2, 'num': 9, 'event_type': 'shot', 'outcome': 'wide', 'cx': 90, 'tsec': 80},
+    )
+
+
+def test_a_lone_restart_won_at_once_by_the_rival_is_a_loss():
+    """Un saque suelto que el rival gana enseguida es una pérdida, aunque su jugada no tenga eventos del equipo."""
+    events, plays = lone_restart_game()
+    assert plays.loc[plays['play_id'] == 2, ['team_id', 'restart', 'end', 'events']].values.tolist() == [
+        [1, 'throw_in', 'rival', 0]]
+
+    losses = veo_game.losses(events, plays, 1)
+    assert len(losses) == len(veo_game.recoveries(events, plays, 2)) == 1
+    row = losses.iloc[0]
+    assert [row['play_id'], row['team_id'], row['team'], row['split'], row['minute'], row['tsec'], row['event']] == [
+        2, 1, 'CD Laredo', 0, 1, 70, 'throw_in']
+    assert losses[['num', 'position', 'cx', 'cy', 'event_type', 'action_id']].isna().all().all()
+    assert not losses.index.isin(events.index).any()
+
+
+def test_the_context_of_a_loss_without_events_is_its_empty_play_and_the_next_one():
+    """El contexto de una pérdida sin eventos del equipo es su jugada vacía y la siguiente, sin nada señalado, y solo sale sin filtro."""
+    events, plays = lone_restart_game()
+    assert veo_game.loss_contexts(events, plays, 1) == {}
+
+    contexts = veo_game.loss_contexts(events, plays, 1, own_half=False)
+    assert list(contexts) == ["1' | #? | throw_in -> wide"]
+    context = contexts["1' | #? | throw_in -> wide"]
+    assert context['play_id'] == 2
+    assert context['events']['play_id'].tolist() == [3, 3]
+    assert context['highlight'] == [False, False]
+
+
 def loss_game() -> tuple[pd.DataFrame, pd.DataFrame]:
     """A game in which team 1 loses the ball with a pass of #10 at minute 10 and team 2 shoots wide after it."""
     return plays_of(
