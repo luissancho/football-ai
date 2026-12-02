@@ -125,10 +125,9 @@ def test_maps_say_how_many_events_have_no_position(word, message):
     assert message in text and 'for tid, name in team_names.items()' in text
 
 
-def test_the_clip_casts_numbers_and_says_which_events_are_not_drawn():
-    """El dibujo del clip pasa los dorsales a enteros, dice cuántos eventos con dst 0 no dibuja y el Markdown lo explica."""
+def test_the_clip_says_which_events_are_not_drawn():
+    """El dibujo del clip dice cuántos eventos con dst 0 no dibuja y el Markdown de la sección lo explica."""
     text = only_cell('utils.plot_pitch_clip(')
-    assert "plot['num'] = plot['num'].astype('Int64')" in text
     assert 'plot.dst == 0' in text and 'no se dibujan porque su destino es su origen (dst = 0)' in text
     clips = [''.join(cell['source']) for cell in read_cells()
              if cell['cell_type'] == 'markdown' and ''.join(cell['source']).startswith('## Clips')]
@@ -146,3 +145,60 @@ def test_the_pass_network_draws_only_players_with_passes():
     text = only_cell('veo_game.pass_network(')
     assert 'nodes = nodes[nodes.passes > 0]' in text
     assert 'edges[edges.num.isin(nodes.index) & edges.dnum.isin(nodes.index)]' in text
+
+
+def test_the_clip_cell_draws_a_moment_with_an_event_without_number(fresh_app, monkeypatch):
+    """La celda del clip dibuja un momento en el que un evento sin dorsal sigue a otro de su equipo con dorsal, y rotula los dorsales sin decimales."""
+    pytest.importorskip('mplsoccer')
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    import pandas as pd
+
+    from mtpy.lib import utils, veo, veo_game
+    from tests.veo_samples import make_actions
+
+    events = veo.build_events(make_actions(
+        {'tsec': 100.0, 'num': 9, 'dnum': 10, 'dx': 60, 'dy': 30},
+        {'tsec': 102.0, 'num': None, 'dnum': 11, 'dx': 70, 'dy': 40},
+        {'tsec': 104.0, 'team_id': 2, 'num': 4, 'dnum': 5, 'dx': 55, 'dy': 20},
+    ))
+    # Como lo devuelve la base de datos (`get_results(formatted=True)`): los enteros con vacíos, como float
+    moment = events.astype({c: 'float64' for c in events.columns if str(events[c].dtype) == 'Int64'})
+    labels = []
+    original = utils.plot_pitch_clip
+
+    def recording(data, sel_team, **kwargs):
+        """Dibuja de verdad y guarda los rótulos que el campo pone en los jugadores."""
+        original(data, sel_team, show=False, **kwargs)
+        labels.extend(text.get_text() for text in plt.gcf().axes[0].texts)
+        plt.close('all')
+
+    monkeypatch.setattr(utils, 'plot_figure', lambda **kwargs: None)    # que no cierre la figura antes de leerla
+    monkeypatch.setattr(utils, 'plot_pitch_clip', recording)
+    namespace = {'moment': moment, 'rival_id': 2, 'sel_tsec': 102.0, 'veo_game': veo_game, 'utils': utils,
+                 'info': {'team': 'CD Laredo', 'rival': 'CD Bezana'}, 'pd': pd}
+    exec(only_cell('utils.plot_pitch_clip('), namespace)
+
+    assert '9' in labels and '4' in labels
+    assert not any(label.endswith('.0') or label in ('nan', '<NA>', 'None') for label in labels)
+
+
+def test_the_clip_cell_says_so_when_no_event_of_the_moment_can_be_drawn(fresh_app, monkeypatch, capsys):
+    """Si todos los eventos con posición del momento tienen el destino en su origen, la celda lo dice y no llama al dibujo."""
+    import pandas as pd
+
+    from mtpy.lib import utils, veo, veo_game
+    from tests.veo_samples import make_actions
+
+    events = veo.build_events(make_actions({'tsec': 100.0, 'num': 9}, {'tsec': 102.0, 'team_id': 2, 'num': 4}))
+    moment = events.astype({c: 'float64' for c in events.columns if str(events[c].dtype) == 'Int64'})
+    moment['dst'] = 0.0                                   # como un duelo: destino = origen
+    calls = []
+    monkeypatch.setattr(utils, 'plot_pitch_clip', lambda *args, **kwargs: calls.append(args))
+    namespace = {'moment': moment, 'rival_id': 2, 'sel_tsec': 101.0, 'veo_game': veo_game, 'utils': utils,
+                 'info': {'team': 'CD Laredo', 'rival': 'CD Bezana'}, 'pd': pd}
+    exec(only_cell('utils.plot_pitch_clip('), namespace)
+
+    assert calls == []
+    assert 'Ningún evento del momento se puede dibujar' in capsys.readouterr().out
