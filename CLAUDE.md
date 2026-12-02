@@ -40,7 +40,7 @@ As of 2026-12-01 **only `CatapultSessions` had been run end to end**, and only i
 
 ## What comes next
 
-`docs/ROADMAP.md` holds the user's planned projects, noted on 2026-12-01: a connector for Veo event CSVs modelled on the Instat one, and automatic event generation and tracking from match video (pitch calibration, detection, tracking, event detection). The first is built (see "Current state"), and so is its follow-up, a notebook for one Veo game with its players loaded from the club website; what remains of both is putting them into service, which the user decides. The second is still notes, not a design: it is planned and built in its own conversation and starts with a spec the user approves. Read the roadmap before starting it.
+`docs/ROADMAP.md` holds the user's planned projects, noted on 2026-12-01: a connector for Veo event CSVs modelled on the Instat one, and automatic event generation and tracking from match video (pitch calibration, detection, tracking, event detection). The first is built (see "Current state"), and so is its follow-up, a notebook for one Veo game with its players loaded from the club website; both were put into service on 2026-12-02, in both databases, for one match. The second project is still notes, not a design. A third, noted on 2026-12-02, is to deduce plays (possessions) from the Veo events, which Veo does not provide and the Veo notebook therefore leaves out (possession, attacks ending in a shot, the context of losses and recoveries, clips by play); it is still notes too. Each is planned and built in its own conversation and starts with a spec the user approves. Read the roadmap before starting either.
 
 ## Commands
 

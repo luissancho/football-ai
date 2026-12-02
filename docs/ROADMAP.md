@@ -93,6 +93,59 @@ Continuar el desarrollo del modelo que genera eventos y sigue un partido de form
 - Qué se hace con el código de terceros sin licencia (CV-07), puesto que el repositorio es público.
 - Dónde viven los pesos y cómo se obtienen, para que un entorno nuevo pueda reproducir las pruebas.
 
+## Proyecto 3 — Jugadas a partir de los eventos de Veo
+
+Anotado el 2026-12-02. Es una nota, no un diseño: se diseña en su propia conversación y empieza por un diseño que Luis aprueba.
+
+### Lo que se quiere
+
+Deducir las jugadas (posesiones) de un partido a partir de sus eventos de Veo, como las que Instat entregaba ya hechas. El cuaderno `notebooks/VeoEventsGame.ipynb` deja fuera, por no haberlas, lo que más se echa en falta de `notebooks/InstatEventsGame.ipynb`:
+
+- la sección de posesión;
+- los ataques que acaban en tiro;
+- el contexto de cada pérdida y de cada recuperación (la jugada anterior y la siguiente);
+- los clips por jugada.
+
+Con las jugadas se abre además el «momentum» de `notebooks/InstatEventsGameMom.ipynb`.
+
+### De qué se parte
+
+- **Cómo eran las jugadas de Instat** (`mtpy/lib/instat.py`, `build_plays`, alrededor de la línea 1358; tabla `football.instat_games_plays`, modelo `InstatGamesPlays`):
+  - Instat daba, además de las acciones, sus **secuencias** de posesión con un tipo de ataque. Las jugadas se construían cruzando los eventos con esas secuencias.
+  - Una jugada empieza en la primera acción de posesión de un equipo: un tiro, o un pase, una intercepción, un `pickup` o un regate con éxito. Empieza cuando cambia la secuencia o el equipo.
+  - Cada jugada guarda:
+    - claves y `play_id`;
+    - `seq_id`, `team` y `event_id`, que es el evento que la decide;
+    - `split`, `minute`, `event_start`/`event_end` y `second_start`/`second_end`;
+    - `team_id`, `play_type`, y `event_type`, `event` y `outcome` del evento final;
+    - `tsec`, `tsec_start` y `tsec_end`.
+  - `play_type` es el tipo de ataque de Instat: `positional`, `counter`, `free_kick`, `corner`, `throwin`, `penalty`, o vacío.
+  - La «línea de tiempo» (`timeline`) son los eventos, sin los duelos perdidos, con los datos de su jugada (`play_id`, `play_team`, `play_play_type`…). Los cuadernos dibujan sobre ella.
+  - Instat es código de referencia: no se arregla ni se reutiliza (FUT-07 a FUT-14 de `docs/AUDIT.md` lo rompen con pandas 2). Sirve de modelo del resultado, no del código.
+- **Ejemplos del resultado de Instat** en `files/events/` (fuera de git): `es-2223-4-1-27-cdl-pca-plays.csv` y `-timeline.csv`, de un partido del Laredo, y el de `es-2223-2-1-27-rac-leg-…`.
+  - El del Laredo tiene 220 jugadas de los dos equipos.
+  - Por tipo de ataque: 166 `positional`, 17 `counter`, 10 `corner`, 6 `free_kick` y 21 sin tipo.
+  - Por evento final: 103 pase, 32 falta, 20 tiro, 19 duelo, 19 `move` y el resto otros.
+  - Duración: mediana de 9 s; cuartiles, 4 s y 19 s; máximo, 110 s.
+- **Lo que trae Veo** (diseño del conector, `docs/superpowers/specs/2026-12-01-veo-events-design.md`):
+  - **No trae secuencias ni tipo de ataque.** Las jugadas se tienen que deducir.
+  - **Las acciones** (`football.veo_games_actions`) incluyen las paradas del juego: `out_of_play`, `goal`, y los saques `throw_in`, `goal_kick`, `free_kick`, `corner_kick`, `kick_off` y `penalty_kick`. En el ejemplo hay 86 balones fuera y 62 saques de banda.
+  - **Los eventos** (`football.veo_games_events`) traen equipo, `success` (que a veces está vacío), `outcome` (`loss`, `recovery`, `interception`, `out`…), tiempos `tsec` sobre el vídeo y coordenadas en el marco del equipo.
+  - `mtpy/lib/veo.py` ya tiene una regla de «quién tiene el balón después», en `_ball_after` (línea 394). Busca la primera acción de balón del mismo periodo en 5 s, cortando en una parada del juego. Sirve de punto de partida.
+- **Dónde se usarían:** `mtpy/lib/veo_game.py` y el cuaderno, que se rellenarían con las secciones que faltan.
+- **Partido de prueba:** el Bezana–Laredo, ya cargado en las dos bases de datos (`es-2627-5-3-12-cdl-a-bez`, 1.414 eventos). Tiene su vídeo en `files/veo/es-2627/CDL/` para comprobar a ojo dónde empieza y acaba una jugada.
+
+### Para el diseño
+
+- **Qué es una jugada aquí.** ¿Una posesión de un equipo de principio a fin (hasta que el rival tiene el balón o se para el juego)? ¿O, como en Instat, también se corta cuando cambia la «secuencia»?
+- **Cuándo cambia la posesión.** ¿Qué eventos la dan y cuáles la quitan? ¿Qué se hace con los duelos, que Veo no siempre resuelve, y con los eventos con `success` vacío? ¿Cuánto tiempo sin eventos corta una jugada?
+- **Tipo de ataque.** Los de balón parado salen del saque que inicia la jugada. ¿Se quiere distinguir contraataque de ataque posicional? Sería una deducción (velocidad, avance, número de pases) y el principio del conector es no hacer pasar lo deducido por medido.
+- **Dónde se guarda.**
+  - ¿Una tabla `football.veo_games_plays` calcada de `instat_games_plays`, con su pipeline?
+  - ¿O columnas de jugada en `football.veo_games_events`?
+  - ¿O solo un cálculo en `mtpy/lib/veo_game.py` para el cuaderno, sin tabla?
+- **Cómo se comprueba.** Con el vídeo del partido de ejemplo: una muestra de jugadas revisadas a ojo, y las cifras del partido de Instat del Laredo como orden de magnitud. No como objetivo: los dos sistemas etiquetan distinto.
+
 ## Pendiente de antes
 
 Lo que quedó abierto al cerrar la preparación del repositorio está en `docs/AUDIT.md`. Lo más cercano a estos dos proyectos:
