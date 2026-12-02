@@ -218,12 +218,12 @@ def test_reference_needs_a_key(reference_app):
 
 
 def test_the_draft_files_of_es_2627_are_valid(fresh_app):
-    """El borrador versionado en `data/reference/` se lee sin errores y trae el partido del ejemplo."""
+    """Los ficheros versionados de `es-2627` en `data/reference/` se leen sin errores y traen el partido del ejemplo con su 3-1."""
     sheet, calendar = read(FileSystem(os.path.join(ROOT, 'data')))
     assert sheet[['level', 'group', 'name', 'code']].values.tolist() == [[5, 3, 'CD Laredo', 'CDL'], [5, 3, 'CD Bezana', 'BEZ']]
     game = calendar.iloc[0]
     assert (game.team, game.day, game['loc'], game.rival, game.date) == ('CDL', 12, 'away', 'BEZ', pd.Timestamp('2026-11-21'))
-    assert pd.isna(game.score_team) and len(calendar) == 1
+    assert (game.score_team, game.score_rival) == (3, 1) and len(calendar) == 1
 
 
 def test_a_changed_game_is_listed_with_its_stored_and_new_values(fresh_app, tmp_path):
