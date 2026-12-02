@@ -3,7 +3,8 @@ import os
 import pandas as pd
 import pytest
 
-from mtpy.lib import veo
+from mtpy.lib import veo, veo_game
+from mtpy.lib.veo_plays import build_plays
 from tests.veo_samples import GAME, TEAM_NAMES
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
@@ -59,3 +60,47 @@ def test_the_real_match_keeps_the_model_consistent(match):
     assert set(events.event_type) <= {'pass', 'shot', 'foul', 'duel', 'interception', 'pickup'}
     assert not events.action.isin(['out_of_play', 'throw_in', 'goal_kick', 'corner_kick', 'free_kick', 'kick_off',
                                    'penalty_kick', 'foul_target']).any()
+
+
+@pytest.fixture(scope='module')
+def plays(match):
+    """Jugadas y eventos con su jugada del Bezana-Laredo real, calculados con `build_plays`."""
+    _, actions, events = match
+    return build_plays(actions, events)
+
+
+def test_the_real_match_plays_never_cross_half_time_nor_overlap(match, plays):
+    """Cada jugada es de una sola parte, y en cada parte ninguna termina después de que empiece la siguiente."""
+    _, actions, _ = match
+    table, played = plays
+    assert not table.empty and table.split.notna().all()
+    halves = played.dropna(subset=['play_id']).groupby('play_id').split.nunique()
+    assert (halves == 1).all()
+    for _, half in table.sort_values('play_id').groupby('split'):
+        assert (half.tsec_end.iloc[:-1].to_numpy() <= half.tsec_start.iloc[1:].to_numpy()).all()
+        assert (half.tsec_start.diff().dropna() >= 0).all()
+
+
+def test_the_real_match_shots_are_in_plays_of_their_team(plays):
+    """Todo tiro tiene jugada, y esa jugada es de su mismo equipo."""
+    played = plays[1]
+    shots = played[played.event_type == 'shot']
+    assert not shots.empty and shots.play_id.notna().all()
+    assert (shots.play_team_id.astype(int) == shots.team_id.astype(int)).all()
+
+
+def test_the_real_match_losses_and_recoveries_pair_up(plays):
+    """Las pérdidas del Laredo son tantas como las recuperaciones del Bezana, y al revés."""
+    table, played = plays
+    laredo, bezana = GAME['team_id'], GAME['team_rival_id']
+    assert len(veo_game.losses(played, table, laredo)) == len(veo_game.recoveries(played, table, bezana)) > 0
+    assert len(veo_game.losses(played, table, bezana)) == len(veo_game.recoveries(played, table, laredo)) > 0
+
+
+def test_the_real_match_has_no_phantom_restart_plays(plays):
+    """Ninguna jugada acaba en un saque de su propio equipo a menos de 0,2 s de su inicio."""
+    table = plays[0].sort_values('play_id')
+    following = table.groupby('split').team_id.shift(-1)
+    restarted = table[table.end.isin(veo.RESTARTS) & (following == table.team_id)]
+    phantom = restarted[restarted.duration < veo.GROUP_TOLERANCE_MS / 1000]
+    assert phantom.empty, phantom[['play_id', 'team', 'end', 'tsec_start', 'tsec_end']].to_string()

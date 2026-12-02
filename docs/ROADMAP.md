@@ -1,6 +1,6 @@
 # Hoja de ruta de `football-ai`
 
-Anotado el 2026-12-01. Son los planes de Luis a corto y medio plazo, tal como los describió ese día. **No son diseños ni están en marcha**: cada proyecto se planificará e implementará en su propia conversación, poco a poco, y empezará por un diseño en `docs/superpowers/specs/AAAA-MM-DD-<tema>-design.md` que Luis aprueba antes de construir. El proyecto 1 ya pasó por ahí: tiene diseño y está construido, y también el cuaderno de un partido de Veo que lo sigue (su apartado «Estado»).
+Anotado el 2026-12-01. Son los planes de Luis a corto y medio plazo, tal como los describió ese día. **No son diseños ni están en marcha**: cada proyecto se planificará e implementará en su propia conversación, poco a poco, y empezará por un diseño en `docs/superpowers/specs/AAAA-MM-DD-<tema>-design.md` que Luis aprueba antes de construir. El proyecto 1 ya pasó por ahí: tiene diseño y está construido, y también el cuaderno de un partido de Veo que lo sigue (su apartado «Estado»). El proyecto 3, anotado después, también tiene diseño y está construido, pendiente de ponerlo en marcha (su apartado «Estado»).
 
 En cada proyecto, «Lo que se quiere» es la descripción de Luis. «De qué se parte» es lo que había en el repositorio y en disco el 2026-12-01, comprobado ese día. «Para el diseño» son preguntas que quedaron a la vista al anotarlo; no son decisiones.
 
@@ -95,7 +95,7 @@ Continuar el desarrollo del modelo que genera eventos y sigue un partido de form
 
 ## Proyecto 3 — Jugadas a partir de los eventos de Veo
 
-Anotado el 2026-12-02. Es una nota, no un diseño: se diseña en su propia conversación y empieza por un diseño que Luis aprueba.
+Anotado el 2026-12-02 como una nota. Ese mismo día se diseñó y se construyó en su propia conversación (apartado «Estado», al final).
 
 ### Lo que se quiere
 
@@ -145,6 +145,25 @@ Con las jugadas se abre además el «momentum» de `notebooks/InstatEventsGameMo
   - ¿O columnas de jugada en `football.veo_games_events`?
   - ¿O solo un cálculo en `mtpy/lib/veo_game.py` para el cuaderno, sin tabla?
 - **Cómo se comprueba.** Con el vídeo del partido de ejemplo: una muestra de jugadas revisadas a ojo, y las cifras del partido de Instat del Laredo como orden de magnitud. No como objetivo: los dos sistemas etiquetan distinto.
+
+### Estado
+
+- **Diseño:** `docs/superpowers/specs/2026-12-02-veo-plays-design.md`, aprobado por Luis el 2026-12-02. Las preguntas del apartado anterior se responden en sus secciones 6 y 7: una jugada es una posesión de un equipo hasta que el rival se hace con el balón o se para el juego, con contraataque y ataque posicional deducidos, y se calcula al cargar el partido, sin tabla.
+- **Plan:** `docs/superpowers/plans/2026-12-02-veo-plays.md`, en ocho tareas, todas hechas.
+- **Construido y probado sin base de datos** el 2026-12-02:
+  - `mtpy/lib/veo_plays.py` con `build_plays`: los cortes de 6.2, el evento que decide la jugada con la regla de Instat, el tipo de ataque y la regla de contraataque de 6.3, con los umbrales como constantes con nombre.
+  - `mtpy/lib/veo_game.py`: `load_game` calcula las jugadas (`VeoGame.plays`) y las pone en los eventos; pérdidas y recuperaciones salen ahora de las jugadas, y hay funciones para sus contextos, la posesión total, por partes y por tramos, los ataques con tiro, el clip de una jugada y la lista de revisión.
+  - El cuaderno `notebooks/VeoEventsGame.ipynb`, con diez secciones: las nuevas Posesión y Revisión de jugadas, y Datos, Pérdidas y recuperaciones, Tiros y Clips ampliadas. Se sigue versionando sin ejecutar.
+  - Las etiquetas `PlayTypes` en `data/reference/veo-models.csv`, con «(deducido)» en `positional` y `counter`.
+  - Tests: `tests/test_football_veo_plays.py` (nuevo, un test por regla), los ampliados de `veo_game`, del cuaderno y de `reference`, y cuatro comprobaciones sobre el partido real en `tests/test_football_veo_sample.py`, que se saltan sin el CSV: ninguna jugada cruza el descanso ni se solapa con la siguiente, todo tiro está en una jugada de su equipo, las pérdidas de cada equipo son tantas como las recuperaciones del otro, y no hay jugadas fantasma de menos de 0,2 s antes de un saque del mismo equipo.
+- **Cifras del partido de ejemplo**, medidas en memoria sobre el CSV, sin base de datos, y **pendientes de la revisión con el vídeo** (por eso no están en ningún test):
+  - 222 jugadas, 111 de cada equipo. Por tipo: 178 `positional`, 20 `throwin`, 10 `counter` (2 con tiro), 8 `free_kick`, 5 `corner` y 1 `penalty`. 28 de un solo evento, mediana de 9 s, 18 con tiro (14 del Laredo y 4 del Bezana).
+  - Posesión del Laredo: 59,7 % en el partido y en cada parte.
+  - Pérdidas y recuperaciones: 52 pérdidas del Laredo y 52 recuperaciones del Bezana; 53 pérdidas del Bezana y 53 recuperaciones del Laredo. Tres de las pérdidas del Laredo son saques de banda sueltos que el rival gana enseguida, sin posición.
+  - 59 jugadas las decide un duelo (regla de Instat: el último evento del equipo); conviene mirarlas en la revisión.
+  - Frente a la medición previa de 4.3 del diseño (unas 185 jugadas, 62 de un solo evento, mediana de 5 s, 62 % de posesión, unos 7 contraataques): hay más jugadas porque cada saque abre la suya, y menos de un solo evento porque la jugada de un saque empieza en la primera acción de su `event_id`.
+- **Limitación conocida:** `utils.plot_pitch_clip` no dibuja los eventos con `dst` = 0, así que una recuperación por entrada o `pickup` no se ve resaltada en las rejillas de contexto; el cuaderno dice cuántas.
+- **Pendiente: la puesta en marcha** (sección 6.8 del diseño), que decide Luis paso a paso: revisar las etiquetas `PlayTypes`; `reference` sin `apply` y después con `apply`, primero en la base de datos local y después en producción, comprobando antes a qué base de datos apunta la aplicación; y ejecutar el cuaderno sobre una copia y revisar con el vídeo la lista de jugadas del final. No hacen falta tablas ni columnas nuevas, ni recargar el partido. Las cifras del test del partido real se fijan después de esa revisión.
 
 ## Pendiente de antes
 
