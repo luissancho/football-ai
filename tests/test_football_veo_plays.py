@@ -227,3 +227,33 @@ def test_build_plays_names_the_missing_columns():
     actions, events = make_game({'event_type': 'pass', 'success': 1})
     with pytest.raises(veo_plays.VeoPlaysError, match='success'):
         veo_plays.build_plays(actions, events.drop(columns='success'))
+
+
+def test_a_goal_with_its_own_shot_opens_the_play_of_its_team():
+    """El tiro que Veo pone en la propia fila del gol abre la jugada de su equipo, que termina en goal."""
+    plays, events = plays_of(
+        {'team_id': 2, 'event_type': 'pass', 'success': 1, 'tsec': 10},
+        {'action': 'goal', 'team_id': 1, 'tsec': 15, 'event_type': 'shot', 'event': 'goal', 'success': 1,
+         'outcome': 'goal'},
+    )
+    assert plays['team_id'].tolist() == [2, 1]
+    assert plays['end'].tolist() == ['rival', 'goal']
+    assert plays.loc[1, 'tsec_start'] == plays.loc[1, 'tsec_end'] == 15
+    assert events['play_id'].tolist() == [1, 2]
+
+
+@pytest.mark.parametrize('rival_event', [
+    {'action': 'interception', 'event_type': 'interception', 'success': 1, 'outcome': 'posession'},
+    {'action': 'shot', 'event_type': 'shot', 'success': 0, 'outcome': 'wide'},
+    {'action': 'possession', 'event_type': 'pickup', 'success': 1, 'outcome': 'posession'},
+    {'action': 'dribble', 'event_type': 'duel', 'event': 'dribble', 'success': 1},
+])
+def test_each_possession_event_opens_the_play_of_its_team(rival_event):
+    """Cada clase de evento de posesión del rival, por sí sola, abre su jugada tras la del otro equipo."""
+    plays, events = plays_of(
+        {'event_type': 'pass', 'success': 1},
+        {**rival_event, 'team_id': 2},
+    )
+    assert plays['team_id'].tolist() == [1, 2]
+    assert plays.loc[0, 'end'] == 'rival'
+    assert events['play_id'].tolist() == [1, 2]

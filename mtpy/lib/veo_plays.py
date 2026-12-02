@@ -147,11 +147,12 @@ def _walk(rows: pd.DataFrame, events: pd.DataFrame) -> tuple[list[dict], list]:
     """Cut the game into plays, walking each ``split`` by ``action_id`` (section 6.2 of the design).
 
     At each action, in this order: a gap of more than ``MAX_GAP_S`` since the previous action closes the play at its
-    last event (``gap``); a cutting stoppage (``_cutting_stoppages``) takes its own events into the play and closes
-    it at its ``tsec``, with its name as ``end``; a restart anchored there (``_anchors``) closes the play with its
-    name and opens a play of its team; then each event of the action, in input order, joins the play in course (or
-    none), after closing it (``rival``) and opening a play of its team when it is a possession event of the other
-    team, or of any team with no play in course. In the ``event_id`` where a play opens because the team changed,
+    last event (``gap``); a cutting stoppage (``_cutting_stoppages``) gives its own events their play as below (the
+    shot that Veo puts on a lone ``goal`` row opens the play of its team) and then closes it at its ``tsec``, with its
+    name as ``end``; a restart anchored there (``_anchors``) closes the play with its name and opens a play of its
+    team; then each event of the action, in input order, joins the play in course (or none), after closing it
+    (``rival``) and opening a play of its team when it is a possession event of the other team, or of any team with
+    no play in course (``take_events``). In the ``event_id`` where a play opens because the team changed,
     the events of the losing team go to the previous play. The play in course at the end of the ``split`` closes at
     its last event (``period_end``).
 
@@ -242,6 +243,44 @@ def _walk(rows: pd.DataFrame, events: pd.DataFrame) -> tuple[list[dict], list]:
             assigned[position] = play['play_id']
             play['last_tsec'] = max(play['last_tsec'], tsec)
 
+    def take_events(positions: list[int], row: tuple, current: dict | None,
+                    dispute: tuple | None) -> tuple[dict | None, tuple | None]:
+        """Give the events of one action their play, opening a play when one of them is of possession.
+
+        In the ``event_id`` of ``dispute``, an event of the losing team joins the previous play. Otherwise a
+        possession event of the other team, or of any team with no play in course, closes the play in course
+        (``rival``) and opens one of its team; then the event joins the play in course, or none.
+
+        Parameters
+        ----------
+        positions : list[int]
+            Positions in ``events`` of the events of the action, in input order.
+        row : tuple
+            The action (a named tuple from ``itertuples``).
+        current : dict | None
+            Play in course, or ``None``.
+        dispute : tuple | None
+            ``(event_id, previous play)`` of the play opened last by a change of team, or ``None``.
+
+        Returns
+        -------
+        tuple[dict | None, tuple | None]
+            The play in course and the dispute after these events.
+        """
+        for position in positions:
+            team_id = events['team_id'].iat[position]
+            event_id = events['event_id'].iat[position]
+            if dispute is not None and event_id == dispute[0] and team_id == dispute[1]['team_id']:
+                join(position, dispute[1], row.tsec)
+                continue
+            if possession[position] and pd.notna(team_id) and (current is None or current['team_id'] != team_id):
+                previous = current
+                close_play(current, row.tsec, 'rival')
+                current = open_play(team_id, row, None)
+                dispute = (event_id, previous) if previous is not None else None
+            join(position, current, row.tsec)
+        return current, dispute
+
     for _, part in rows.groupby('split', sort=True):
         current = None
         dispute = None
@@ -256,8 +295,7 @@ def _walk(rows: pd.DataFrame, events: pd.DataFrame) -> tuple[list[dict], list]:
             action_id = int(row.action_id)
             positions = by_action.get(action_id, [])
             if action_id in cutting:
-                for position in positions:
-                    join(position, current, row.tsec)
+                current, dispute = take_events(positions, row, current, dispute)
                 positions = []
                 close_play(current, row.tsec, row.action)
                 current = None
@@ -265,20 +303,25 @@ def _walk(rows: pd.DataFrame, events: pd.DataFrame) -> tuple[list[dict], list]:
                 close_play(current, row.tsec, restart)
                 current = open_play(team_id, row, restart) if pd.notna(team_id) else None
                 dispute = None
-            for position in positions:
-                team_id = events['team_id'].iat[position]
-                if dispute is not None and events['event_id'].iat[position] == dispute[0] \
-                        and team_id == dispute[1]['team_id']:
-                    join(position, dispute[1], row.tsec)
-                    continue
-                if possession[position] and pd.notna(team_id) and (current is None or current['team_id'] != team_id):
-                    previous = current
-                    close_play(current, row.tsec, 'rival')
-                    current = open_play(team_id, row, None)
-                    dispute = (events['event_id'].iat[position], previous) if previous is not None else None
-                join(position, current, row.tsec)
+            current, dispute = take_events(positions, row, current, dispute)
         close_play(current, current['last_tsec'] if current is not None else None, 'period_end')
     return plays, assigned
+
+
+def _empty_ids(length: int) -> pd.api.extensions.ExtensionArray:
+    """Build an empty column of identifiers.
+
+    Parameters
+    ----------
+    length : int
+        Number of rows.
+
+    Returns
+    -------
+    pd.api.extensions.ExtensionArray
+        ``length`` missing values of type ``Int64``.
+    """
+    return pd.array([None] * length, dtype='Int64')
 
 
 def _empty_plays() -> pd.DataFrame:
@@ -350,8 +393,8 @@ def build_plays(actions: pd.DataFrame, events: pd.DataFrame) -> tuple[pd.DataFra
     for column in EVENT_PLAY_COLUMNS:
         played[column] = None
     if actions.empty or events.empty:
-        played['play_id'] = pd.array([None] * len(played), dtype='Int64')
-        played['play_team_id'] = pd.array([None] * len(played), dtype='Int64')
+        played['play_id'] = _empty_ids(len(played))
+        played['play_team_id'] = _empty_ids(len(played))
         return _empty_plays(), played
 
     rows = _prepare_rows(actions)
@@ -363,7 +406,7 @@ def build_plays(actions: pd.DataFrame, events: pd.DataFrame) -> tuple[pd.DataFra
     play_ids = pd.Series(assigned, index=played.index, dtype='float64')
     played['play_id'] = play_ids.astype('Int64')
     if not plays:
-        played['play_team_id'] = pd.array([None] * len(played), dtype='Int64')
+        played['play_team_id'] = _empty_ids(len(played))
         return _empty_plays(), played
 
     frame = pd.DataFrame(plays)
