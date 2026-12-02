@@ -218,7 +218,8 @@ def load_game(competition: str, day: int, team: str, lang: str = 'es') -> VeoGam
     Load a game of one team with its players, Veo actions, events and plays, and the labels.
 
     Reads the database; the filters of actions and events are those of `VeoGamesEvents.read_task`. The plays come
-    from `build_plays`; when it fails, the game is loaded without plays and with a warning.
+    from `build_plays`; when the game has no actions, or `build_plays` fails, the game is loaded without plays and
+    with a warning.
 
     Parameters
     ----------
@@ -276,7 +277,8 @@ def load_game(competition: str, day: int, team: str, lang: str = 'es') -> VeoGam
     if _is_empty(players):
         players = pd.DataFrame(columns=['team_id', 'num'] + PLAYER_COLUMNS)
         warn('El partido no tiene jugadores en games_players: ejecuta wp_games_players; se sigue solo con dorsales')
-    if _is_empty(actions):
+    has_actions = not _is_empty(actions)
+    if not has_actions:
         actions = pd.DataFrame(columns=['team_id', 'num'])
 
     labels = {}
@@ -292,15 +294,20 @@ def load_game(competition: str, day: int, team: str, lang: str = 'es') -> VeoGam
 
     actions = attach_players(actions, players)
     events = attach_players(events, players)
-    try:
-        plays, events = build_plays(actions, events)
-    except VeoPlaysError as error:
-        warn('No se han podido calcular las jugadas: {}'.format(error))
+    if not has_actions:
+        warn('El partido no tiene acciones de Veo: ejecuta veo_games_actions de ese partido; se sigue sin jugadas')
         plays = pd.DataFrame(columns=PLAY_COLUMNS)
         events = _without_plays(events)
     else:
-        if plays.empty:
-            warn('El partido no tiene jugadas: ningún evento de posesión ni saque abre una')
+        try:
+            plays, events = build_plays(actions, events)
+        except VeoPlaysError as error:
+            warn('No se han podido calcular las jugadas: {}'.format(error))
+            plays = pd.DataFrame(columns=PLAY_COLUMNS)
+            events = _without_plays(events)
+        else:
+            if plays.empty:
+                warn('El partido no tiene jugadas: ningún evento de posesión ni saque abre una')
 
     return VeoGame(
         game=game,
@@ -824,25 +831,49 @@ def _number(value: object, missing: str) -> str:
     return missing if value is None or pd.isna(value) else str(int(value))
 
 
-def _text(value: object) -> str:
+def _text(value: object, labels: Optional[dict] = None, model: Optional[str] = None) -> str:
     """
-    Write a name for a title.
+    Write a name for a title, translated when labels are given.
 
     Parameters
     ----------
     value : object
         The name, possibly missing.
+    labels : dict, optional
+        `VeoGame.labels`; without them the internal name is written.
+    model : str, optional
+        Model of `veo_models` the name belongs to (`Events`, `Outcomes`, `Actions`); needed with `labels`.
 
     Returns
     -------
     str
-        The name, or `-` when it is missing.
+        `-` when the name is missing; otherwise its label (`label`), or the name itself when there are no labels
+        or no label for it.
     """
-    return '-' if value is None or pd.isna(value) else str(value)
+    if value is None or pd.isna(value):
+        return '-'
+    return str(value) if labels is None else label(labels, model, str(value))
+
+
+def _is_built_row(index: object) -> bool:
+    """
+    Tell whether a row of `_plays_events` was built from a play, because the play has no event of its team.
+
+    Parameters
+    ----------
+    index : object
+        Label of the row; built rows are labelled `-play_id`, and events have labels from 0.
+
+    Returns
+    -------
+    bool
+        True for a built row, whose `event` is the restart of the play (an `Actions` name such as `throw_in`).
+    """
+    return pd.api.types.is_integer(index) and index < 0
 
 
 def _contexts(events: pd.DataFrame, plays: pd.DataFrame, team_id: int, recovered: bool,
-              in_half: bool) -> dict[str, dict]:
+              in_half: bool, labels: Optional[dict] = None) -> dict[str, dict]:
     """
     Build the contexts of the losses or the recoveries of a team.
 
@@ -859,6 +890,9 @@ def _contexts(events: pd.DataFrame, plays: pd.DataFrame, team_id: int, recovered
         next one of the same half).
     in_half : bool
         Keep only the losses with `cx` < `HALF_LINE` or the recoveries with `cx` >= `HALF_LINE`.
+    labels : dict, optional
+        `VeoGame.labels`, to write the titles with the labels of events (`Events`), outcomes (`Outcomes`) and, in a
+        loss without an event of its team, of its restart (`Actions`); without them, the internal names.
 
     Returns
     -------
@@ -875,14 +909,15 @@ def _contexts(events: pd.DataFrame, plays: pd.DataFrame, team_id: int, recovered
     for index, row in chosen.iterrows():
         play_id = int(row['play_id'])
         play = neighbours.loc[play_id]
+        event = _text(row['event'], labels, 'Actions' if _is_built_row(index) else 'Events')
         if recovered:
             play_ids = [int(play['previous_id']), play_id]
             title = "{}' | #{} | {} ({})".format(_number(row['minute'], '-'), _number(row['num'], '?'),
-                                                 _text(row['event']), _text(play['outcome']))
+                                                 event, _text(play['outcome'], labels, 'Outcomes'))
         else:
             play_ids = [play_id] if pd.isna(play['next_id']) else [play_id, int(play['next_id'])]
             title = "{}' | #{} | {} -> {}".format(_number(row['minute'], '-'), _number(row['num'], '?'),
-                                                  _text(row['event']), _text(play['next_outcome']))
+                                                  event, _text(play['next_outcome'], labels, 'Outcomes'))
         if title in out:
             title = '{} [jugada {}]'.format(title, play_id)
         out[title] = {
@@ -893,7 +928,8 @@ def _contexts(events: pd.DataFrame, plays: pd.DataFrame, team_id: int, recovered
     return out
 
 
-def loss_contexts(events: pd.DataFrame, plays: pd.DataFrame, team_id: int, own_half: bool = True) -> dict[str, dict]:
+def loss_contexts(events: pd.DataFrame, plays: pd.DataFrame, team_id: int, own_half: bool = True,
+                  labels: Optional[dict] = None) -> dict[str, dict]:
     """
     Each loss of a team with its play and the next play of the same half, to draw them.
 
@@ -909,6 +945,10 @@ def loss_contexts(events: pd.DataFrame, plays: pd.DataFrame, team_id: int, own_h
         Keep only the losses whose event starts in the team's own half (`cx` < `HALF_LINE`). A loss without an
         event of the team has no `cx`, so it is kept only when this is False; its context is its play (with no
         event of the team) and the next one, with nothing highlighted.
+    labels : dict, optional
+        `VeoGame.labels`: the event and the outcome of the title are written with their labels (`Events` and
+        `Outcomes`), and the restart of a loss without an event of the team with that of `Actions`. Without them,
+        the internal names.
 
     Returns
     -------
@@ -918,11 +958,11 @@ def loss_contexts(events: pd.DataFrame, plays: pd.DataFrame, team_id: int, own_h
         order of the plays. Each value has `play_id` (the play of the loss), `events` (as `play_events` gives them)
         and `highlight` (one boolean per row of `events`, True only in the event of the loss).
     """
-    return _contexts(events, plays, team_id, recovered=False, in_half=own_half)
+    return _contexts(events, plays, team_id, recovered=False, in_half=own_half, labels=labels)
 
 
 def recovery_contexts(events: pd.DataFrame, plays: pd.DataFrame, team_id: int,
-                      rival_half: bool = True) -> dict[str, dict]:
+                      rival_half: bool = True, labels: Optional[dict] = None) -> dict[str, dict]:
     """
     Each recovery of a team with the previous play and its own, to draw them.
 
@@ -936,6 +976,9 @@ def recovery_contexts(events: pd.DataFrame, plays: pd.DataFrame, team_id: int,
         Team to take; the rows of its rival are passed through `flip`.
     rival_half : bool
         Keep only the recoveries whose event is in the rival's half (`cx` >= `HALF_LINE`).
+    labels : dict, optional
+        `VeoGame.labels`: the event and the outcome of the title are written with their labels (`Events` and
+        `Outcomes`). Without them, the internal names.
 
     Returns
     -------
@@ -945,7 +988,7 @@ def recovery_contexts(events: pd.DataFrame, plays: pd.DataFrame, team_id: int,
         value has `play_id` (the play of the recovery), `events` (as `play_events` gives them) and `highlight` (one
         boolean per row of `events`, True only in the event of the recovery).
     """
-    return _contexts(events, plays, team_id, recovered=True, in_half=rival_half)
+    return _contexts(events, plays, team_id, recovered=True, in_half=rival_half, labels=labels)
 
 
 def _split_plays(plays: pd.DataFrame, split: Optional[int]) -> pd.DataFrame:
@@ -1063,7 +1106,8 @@ def possession_strip(plays: pd.DataFrame, events: pd.DataFrame, split: int, team
     return values, annot
 
 
-def shot_attacks(events: pd.DataFrame, plays: pd.DataFrame, team_id: int) -> dict[str, dict]:
+def shot_attacks(events: pd.DataFrame, plays: pd.DataFrame, team_id: int,
+                 labels: Optional[dict] = None) -> dict[str, dict]:
     """
     Each shot of a team inside a play of its own, with the events of the play up to that shot, to draw them.
 
@@ -1075,6 +1119,9 @@ def shot_attacks(events: pd.DataFrame, plays: pd.DataFrame, team_id: int) -> dic
         Plays of the game. Not read: the rows come from `events`; it keeps the calls alike to the other functions.
     team_id : int
         Team to take; the rows of its rival are passed through `flip`.
+    labels : dict, optional
+        `VeoGame.labels`: the outcome of the title is written with its label (`Outcomes`). Without them, the
+        internal name.
 
     Returns
     -------
@@ -1098,7 +1145,7 @@ def shot_attacks(events: pd.DataFrame, plays: pd.DataFrame, team_id: int) -> dic
                 continue
             shot = rows.loc[index]
             title = "{}' | #{} | {}".format(_number(shot['minute'], '-'), _number(shot['num'], '?'),
-                                            _text(shot['outcome'] or None))
+                                            _text(shot['outcome'] or None, labels, 'Outcomes'))
             if title in out:
                 title = '{} [jugada {}]'.format(title, play_id)
             out[title] = {

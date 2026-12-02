@@ -221,3 +221,91 @@ def test_the_clip_cell_says_so_when_no_event_of_the_moment_can_be_drawn(fresh_ap
 
     assert calls == []
     assert 'Ningún evento del momento se puede dibujar' in capsys.readouterr().out
+
+
+def grid_context() -> dict:
+    """A context like those of `veo_game.loss_contexts`: a pass, the highlighted tackle (dst 0) and a rival pickup (dst 0)."""
+    import pandas as pd
+
+    events = pd.DataFrame({
+        'team': ['CD Laredo', 'CD Laredo', 'CD Bezana'], 'num': [9.0, 4.0, None], 'position': ['m', 'd', 'm'],
+        'event_type': ['pass', 'duel', 'pickup'], 'event': ['pass', 'tackle', 'pickup'], 'success': [1.0, 1.0, 1.0],
+        'cx': [30.0, 40.0, 60.0], 'cy': [20.0, 30.0, 40.0], 'dx': [40.0, 40.0, 60.0], 'dy': [30.0, 30.0, 40.0],
+        'dst': [14.1, 0.0, 0.0],
+    })
+    return {'play_id': 1, 'events': events, 'highlight': [False, True, False]}
+
+
+def test_the_context_grid_draws_the_highlighted_event_without_displacement(monkeypatch):
+    """La celda de las rejillas de contexto quita el destino (dst = 0) al evento resaltado, para que se dibuje con su borde negro, y deja igual el resto."""
+    import types
+
+    import numpy as np
+    import pandas as pd
+
+    from mtpy.lib import utils
+
+    context = grid_context()
+    asked, drawn = [], []
+    fake_veo_game = types.SimpleNamespace(
+        loss_contexts=lambda *args, **kwargs: asked.append(kwargs) or {"10' | #4 | Entrada -> Fuera": context}
+    )
+    monkeypatch.setattr(utils, 'plot_pitch_clip_grid', lambda data, sel_team, **kwargs: drawn.append((data, kwargs)))
+    namespace = {'team_names': {1: 'CD Laredo'}, 'dfe': None, 'plays': None, 'veo_game': fake_veo_game,
+                 'utils': utils, 'pd': pd, 'np': np, 'game': types.SimpleNamespace(labels={'Events': {}})}
+    exec(only_cell('veo_game.loss_contexts('), namespace)
+
+    assert asked == [{'own_half': True, 'labels': {'Events': {}}}]
+    xy = drawn[0][0]["10' | #4 | Entrada -> Fuera"]
+    assert xy['dst'].iloc[0] == 14.1 and pd.isna(xy['dst'].iloc[1]) and xy['dst'].iloc[2] == 0
+    assert xy['num'].tolist() == ['9', '4', '']
+    assert drawn[0][1]['ecm'] == {"10' | #4 | Entrada -> Fuera": [None, 'black', None]}
+    assert context['events']['dst'].tolist() == [14.1, 0.0, 0.0]
+
+
+def test_the_highlighted_event_without_displacement_is_drawn_with_a_black_edge(monkeypatch):
+    """Dibujado de verdad, el evento resaltado sin desplazamiento sale en el campo con borde negro, sin avisos."""
+    pytest.importorskip('mplsoccer')
+    import types
+    import warnings
+
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.colors as mcolors
+    import matplotlib.pyplot as plt
+    import numpy as np
+    import pandas as pd
+
+    from mtpy.lib import utils
+
+    context = grid_context()
+    drawn = []
+
+    def recording(data, sel_team, **kwargs):
+        """Draw each context of the grid for real and keep how many points it has and their edge colours."""
+        for title, frame in data.items():
+            utils.plot_pitch_clip(frame, sel_team, show=False, ecm=kwargs['ecm'][title])
+            points = [child for child in plt.gcf().axes[0].collections if len(child.get_offsets()) > 0][0]
+            drawn.append((len(points.get_offsets()), [mcolors.to_hex(color) for color in points.get_edgecolors()]))
+            plt.close('all')
+
+    monkeypatch.setattr(utils, 'plot_figure', lambda **kwargs: None)
+    monkeypatch.setattr(utils, 'plot_pitch_clip_grid', recording)
+    fake_veo_game = types.SimpleNamespace(loss_contexts=lambda *args, **kwargs: {'t': context})
+    namespace = {'team_names': {1: 'CD Laredo'}, 'dfe': None, 'plays': None, 'veo_game': fake_veo_game,
+                 'utils': utils, 'pd': pd, 'np': np, 'game': types.SimpleNamespace(labels={})}
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        exec(only_cell('veo_game.loss_contexts('), namespace)
+
+    # The pass and the highlighted tackle; the rival pickup, not highlighted, keeps its dst 0 and is left out
+    assert len(drawn) == 1
+    count, colors = drawn[0]
+    assert count == 2 and '#000000' in colors
+
+
+@pytest.mark.parametrize('call', ['veo_game.loss_contexts(', 'veo_game.recovery_contexts(', 'veo_game.shot_attacks('])
+def test_the_titles_of_contexts_and_attacks_use_the_labels_of_the_game(call):
+    """Las celdas de contextos y ataques con tiro pasan las etiquetas del partido, para que los títulos no lleven nombres internos."""
+    text = only_cell(call)
+    assert call + 'dfe, plays, tid' in text and 'labels=game.labels' in text

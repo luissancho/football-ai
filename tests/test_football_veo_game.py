@@ -148,16 +148,32 @@ def test_load_game_brings_the_plays_and_the_play_of_each_event(fresh_app, monkey
 
 
 def test_load_game_without_actions_warns_and_goes_on_without_plays(fresh_app, monkeypatch, capsys):
-    """Sin acciones no se pueden calcular las jugadas: se avisa y se sigue con los eventos intactos y sin jugadas."""
+    """Sin acciones se avisa de que falta ejecutar veo_games_actions, sin nombres de columnas, y se sigue sin jugadas."""
     _, events = make_game({'event_type': 'pass', 'success': 1}, {'team_id': 2, 'event_type': 'pass', 'success': 1})
     stub_database(monkeypatch, make_players(), pd.DataFrame(), events, pd.DataFrame(), {})
 
     loaded = veo_game.load_game('es-2627-5-3', 12, 'LAR')
 
     assert loaded.plays.empty and list(loaded.plays.columns) == PLAY_COLUMNS
-    warned = [warning for warning in loaded.warnings if warning.startswith('No se han podido calcular las jugadas')]
-    assert len(warned) == 1 and warned[0] in capsys.readouterr().out
+    assert loaded.warnings[-1] == (
+        'El partido no tiene acciones de Veo: ejecuta veo_games_actions de ese partido; se sigue sin jugadas'
+    )
+    assert not any('jugadas:' in warning or 'columnas' in warning for warning in loaded.warnings)
+    assert loaded.warnings[-1] in capsys.readouterr().out
     assert loaded.events['event_id'].tolist() == events['event_id'].tolist()
+    assert loaded.events[['play_id', 'play_team_id', 'play_type', 'play_outcome']].isna().all().all()
+
+
+def test_load_game_warns_and_goes_on_without_plays_when_build_plays_fails(fresh_app, monkeypatch, capsys):
+    """Con acciones a las que les falta una columna, la carga avisa de que no ha podido calcular las jugadas y sigue sin ellas."""
+    actions, events = make_game({'event_type': 'pass', 'success': 1}, {'team_id': 2, 'event_type': 'pass', 'success': 1})
+    stub_database(monkeypatch, make_players(), actions.drop(columns=['action_id']), events, pd.DataFrame(), {})
+
+    loaded = veo_game.load_game('es-2627-5-3', 12, 'LAR')
+
+    assert loaded.plays.empty and list(loaded.plays.columns) == PLAY_COLUMNS
+    warned = [warning for warning in loaded.warnings if warning.startswith('No se han podido calcular las jugadas')]
+    assert len(warned) == 1 and 'action_id' in warned[0] and warned[0] in capsys.readouterr().out
     assert loaded.events[['play_id', 'play_team_id', 'play_type', 'play_outcome']].isna().all().all()
 
 
@@ -400,6 +416,37 @@ def test_contexts_filter_by_half_with_the_event_origin():
     assert [context['play_id'] for context in veo_game.loss_contexts(events, plays, 1, own_half=False).values()] == [1, 3]
     assert [context['play_id'] for context in veo_game.recovery_contexts(events, plays, 2).values()] == [4]
     assert [context['play_id'] for context in veo_game.recovery_contexts(events, plays, 2, rival_half=False).values()] == [2, 4]
+
+
+LABELS = {
+    'Events': {'pass': 'Pase', 'interception': 'Intercepción', 'throwin': 'Saque de banda (evento)'},
+    'Outcomes': {'wide': 'Fuera'},
+    'Actions': {'throw_in': 'Saque de banda'},
+}
+
+
+def test_context_and_attack_titles_use_the_labels_when_given():
+    """Con etiquetas, los títulos de contextos y ataques traducen evento y desenlace, y el saque de una pérdida sin eventos sale con la etiqueta de su acción."""
+    events, plays = loss_game()
+    assert list(veo_game.loss_contexts(events, plays, 1, labels=LABELS)) == ["10' | #10 | Pase -> Fuera"]
+    assert list(veo_game.recovery_contexts(events, plays, 2, labels=LABELS)) == ["10' | #5 | Intercepción (Fuera)"]
+
+    events, plays = lone_restart_game()
+    assert list(veo_game.loss_contexts(events, plays, 1, own_half=False, labels=LABELS)) == [
+        "1' | #? | Saque de banda -> Fuera"]
+
+    events, plays = plays_of(
+        pass_by(1, num=8, tsec=10), {'team_id': 1, 'num': 9, 'event_type': 'shot', 'outcome': 'wide', 'tsec': 12},
+        {'team_id': 1, 'num': 10, 'event_type': 'shot', 'tsec': 14},
+    )
+    assert list(veo_game.shot_attacks(events, plays, 1, labels=LABELS)) == ["0' | #9 | Fuera", "0' | #10 | -"]
+
+
+def test_context_titles_keep_the_internal_names_without_a_label():
+    """Un nombre sin etiqueta, o sin etiquetas, sale tal cual en el título."""
+    events, plays = loss_game()
+    assert list(veo_game.loss_contexts(events, plays, 1, labels={'Outcomes': {}})) == ["10' | #10 | pass -> wide"]
+    assert list(veo_game.loss_contexts(events, plays, 1, labels=None)) == ["10' | #10 | pass -> wide"]
 
 
 def test_flip_mirrors_both_ends_of_each_event():
