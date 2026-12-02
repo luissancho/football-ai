@@ -257,3 +257,176 @@ def test_each_possession_event_opens_the_play_of_its_team(rival_event):
     assert plays['team_id'].tolist() == [1, 2]
     assert plays.loc[0, 'end'] == 'rival'
     assert events['play_id'].tolist() == [1, 2]
+
+
+def test_the_deciding_event_is_the_last_shot_then_the_last_foul_then_the_last_event_of_the_team():
+    """El evento que decide es el último tiro; si no hay, la última falta; si no, el último evento del equipo."""
+    plays, events = plays_of(
+        {'event_type': 'pass', 'success': 1, 'tsec': 10},
+        {'action': 'shot', 'tsec': 20, 'event_type': 'shot', 'success': 0, 'outcome': 'wide'},
+        {'action': 'shot', 'tsec': 30, 'event_type': 'shot', 'success': 0, 'outcome': 'saved'},
+        {'event_type': 'pass', 'success': 1, 'outcome': 'posession', 'tsec': 35},
+        {'action': 'out_of_play', 'tsec': 40},
+        {'action': 'throw_in', 'team_id': 2, 'tsec': 50},
+        {'team_id': 2, 'tsec': 50.05, 'event_type': 'pass', 'event': 'throwin', 'success': 1, 'outcome': 'posession'},
+        {'action': 'foul', 'tsec': 55, 'event_type': 'foul', 'success': 0, 'outcome': 'foul'},
+        {'action': 'free_kick', 'team_id': 2, 'tsec': 60},
+        {'team_id': 2, 'tsec': 60.05, 'event_type': 'pass', 'event': 'free_kick_pass', 'success': 1,
+         'outcome': 'posession'},
+        {'team_id': 2, 'tsec': 65, 'event_type': 'pass', 'success': 0, 'outcome': 'out'},
+        {'action': 'duel', 'tsec': 66, 'event_type': 'duel'},
+    )
+    assert plays['team_id'].tolist() == [1, 2, 2]
+    assert plays['event_type'].tolist() == ['shot', 'foul', 'pass']
+    assert plays['outcome'].tolist() == ['saved', 'foul', 'out']
+    assert plays['event'].tolist() == ['shot', 'foul', 'pass']
+    deciding = [events.loc[2, 'event_id'], events.loc[5, 'event_id'], events.loc[7, 'event_id']]
+    assert plays['event_id'].tolist() == deciding
+    assert events['play_id'].tolist() == [1, 1, 1, 1, 2, 2, 3, 3, 3]
+    assert events['play_outcome'].tolist() == ['saved'] * 4 + ['foul'] * 2 + ['out'] * 3
+
+
+def test_a_play_without_events_has_no_deciding_event():
+    """Una jugada sin eventos, la de un saque suelto, deja vacío el evento que decide y los recuentos a cero."""
+    plays, events = plays_of(
+        {'event_type': 'pass', 'success': 1, 'tsec': 10},
+        {'action': 'out_of_play', 'tsec': 20},
+        {'action': 'throw_in', 'team_id': 2, 'tsec': 30},
+    )
+    assert plays['team_id'].tolist() == [1, 2] and events['play_id'].tolist() == [1]
+    assert plays.loc[1, ['event_id', 'event_type', 'event', 'outcome']].isna().all()
+    assert plays.loc[1, ['events', 'passes', 'shots']].tolist() == [0, 0, 0]
+    assert plays.loc[1, 'play_type'] == 'positional' and pd.isna(plays.loc[1, 'start_cx'])
+
+
+@pytest.mark.parametrize('restart, cx, expected', [
+    ('corner_kick', 10, 'corner'),
+    ('corner_kick', 104, 'corner'),
+    ('penalty_kick', 20, 'penalty'),
+    ('free_kick', 52.5, 'free_kick'),
+    ('free_kick', 52.4, 'positional'),
+    ('throw_in', 70, 'throwin'),
+    ('throw_in', 69.9, 'positional'),
+    ('goal_kick', 90, 'positional'),
+    ('kick_off', 52.5, 'positional'),
+])
+def test_set_piece_types_follow_the_restart_and_where_it_is_taken(restart, cx, expected):
+    """El tipo de una jugada que abre un saque sale del saque y del cx de su propia acción, no del de su pase."""
+    plays, events = plays_of(
+        {'action': restart, 'cx': cx, 'tsec': 10},
+        {'tsec': 10.05, 'cx': 50, 'event_type': 'pass', 'success': 1},
+    )
+    assert len(plays) == 1 and plays.loc[0, 'restart'] == restart
+    assert plays.loc[0, 'play_type'] == expected
+    assert events['play_type'].tolist() == [expected]
+
+
+@pytest.mark.parametrize('rows, expected', [
+    ([{'action': 'corner_kick', 'cx': None, 'tsec': 10},
+      {'tsec': 10.05, 'cx': 10, 'event_type': 'pass', 'success': 1}], 'corner'),
+    ([{'action': 'free_kick', 'cx': None, 'tsec': 10},
+      {'tsec': 10.05, 'cx': 60, 'event_type': 'pass', 'success': 1}], 'free_kick'),
+    ([{'action': 'free_kick', 'cx': None, 'tsec': 10},
+      {'tsec': 11, 'cx': 60, 'event_type': 'pass', 'success': 1}], 'free_kick'),
+    ([{'action': 'throw_in', 'cx': None, 'tsec': 10}], 'positional'),
+])
+def test_a_restart_without_coordinates_uses_its_kick_or_stays_positional(rows, expected):
+    """Un saque sin cx toma el de su pase, junto a él o suelto, y sin pase queda positional (salvo el córner)."""
+    plays, _ = plays_of({'team_id': 2, 'event_type': 'pass', 'success': 1, 'tsec': 1},
+                        {'action': 'out_of_play', 'team_id': 2, 'tsec': 2}, *rows)
+    assert plays['team_id'].tolist() == [2, 1]
+    assert plays.loc[1, 'restart'] == rows[0]['action'] and plays.loc[1, 'play_type'] == expected
+
+
+def counter_rows(previous_end: str | None = None, start_cx: float = 40, arrival: float = 32,
+                 passes: int = 4) -> list[dict]:
+    """Build the rows of a recovery of team 1 after a play of team 2, that reaches the final third with a pass.
+
+    The play of team 2 starts at 10 s; team 1 recovers the ball at 20 s at ``start_cx``, gives ``passes - 1``
+    completed passes from 21 s, two seconds apart, and at 30 s one more, completed, to ``dx`` 75, that arrives at
+    ``arrival``; an ``out_of_play`` at 40 s ends the play.
+
+    Parameters
+    ----------
+    previous_end : str | None
+        A stoppage of team 2 at 15 s that ends its play (e.g. ``'out_of_play'``), or ``None`` for none.
+    start_cx : float
+        ``cx`` of the recovery, the first event of the play.
+    arrival : float
+        ``tsec_end`` of the pass into the final third.
+    passes : int
+        Passes of team 1 until it reaches the final third, that one included.
+
+    Returns
+    -------
+    list[dict]
+        Rows for ``make_game``.
+    """
+    rows = [{'team_id': 2, 'tsec': 10, 'event_type': 'pass', 'success': 1}]
+    if previous_end is not None:
+        rows.append({'action': previous_end, 'team_id': 2, 'tsec': 15})
+    rows.append({'action': 'interception', 'tsec': 20, 'cx': start_cx, 'event_type': 'interception',
+                 'success': 1, 'outcome': 'recovery'})
+    rows += [{'tsec': 21 + 2 * k, 'cx': 45, 'event_type': 'pass', 'success': 1} for k in range(passes - 1)]
+    rows.append({'tsec': 30, 'tsec_end': arrival, 'cx': 60, 'dx': 75, 'event_type': 'pass', 'success': 1})
+    rows.append({'action': 'out_of_play', 'tsec': 40})
+    return rows
+
+
+def test_a_quick_recovery_that_reaches_the_final_third_is_a_counter():
+    """Una recuperación en campo propio tras el rival que llega al último tercio en 12 s con 4 pases es counter."""
+    plays, events = plays_of(*counter_rows())
+    assert plays['team_id'].tolist() == [2, 1]
+    assert plays.loc[0, 'end'] == 'rival'
+    play = plays.loc[1]
+    assert play['play_type'] == 'counter'
+    assert play['start_cx'] == 40 and play['third_seconds'] == pytest.approx(12)
+    assert events.loc[events['play_id'] == 2, 'play_type'].eq('counter').all()
+    assert plays.loc[0, 'play_type'] == 'positional'
+
+
+@pytest.mark.parametrize('change', [
+    {'previous_end': 'out_of_play'},
+    {'start_cx': 52.5},
+    {'arrival': 32.1},
+    {'passes': 5},
+])
+def test_each_condition_of_the_counter_is_needed(change):
+    """Si falla una sola condición del contraataque (tras el rival, campo propio, tiempo o pases), es positional."""
+    plays, _ = plays_of(*counter_rows(**change))
+    play = plays[plays['team_id'] == 1].iloc[0]
+    assert play['play_type'] == 'positional'
+
+
+@pytest.mark.parametrize('second, expected', [
+    ({'tsec': 15, 'tsec_end': 16, 'dx': 80, 'event_type': 'pass', 'success': 0}, None),
+    ({'tsec': 15, 'tsec_end': 17, 'dx': 70, 'event_type': 'pass', 'success': 1}, 7),
+    ({'tsec': 15, 'tsec_end': None, 'dx': 75, 'event_type': 'pass', 'success': 1}, 5),
+    ({'action': 'possession', 'tsec': 15, 'cx': 70, 'event_type': 'pickup'}, 5),
+    ({'tsec': 15, 'dx': 69.9, 'event_type': 'pass', 'success': 1}, None),
+])
+def test_reaching_the_final_third_counts_an_event_there_or_a_completed_pass_into_it(second, expected):
+    """Llega al último tercio un evento del equipo con cx 70 o un pase completado con dx 70, no un pase fallado."""
+    plays, _ = plays_of(
+        {'tsec': 10, 'cx': 40, 'event_type': 'pass', 'success': 1},
+        {'action': 'duel', 'team_id': 2, 'tsec': 12, 'cx': 90, 'event_type': 'duel'},
+        second,
+    )
+    assert len(plays) == 1
+    if expected is None:
+        assert pd.isna(plays.loc[0, 'third_seconds'])
+    else:
+        assert plays.loc[0, 'third_seconds'] == pytest.approx(expected)
+
+
+def test_counts_of_a_play_are_of_its_team():
+    """events, passes y shots cuentan solo los eventos del equipo de la jugada, no los del rival que caen en ella."""
+    plays, events = plays_of(
+        {'tsec': 10, 'event_type': 'pass', 'success': 1},
+        {'action': 'duel', 'team_id': 2, 'tsec': 15, 'event_type': 'duel'},
+        {'tsec': 20, 'event_type': 'pass', 'success': 0},
+        {'team_id': 2, 'tsec': 25, 'event_type': 'pass', 'success': 0},
+        {'action': 'shot', 'tsec': 30, 'event_type': 'shot', 'success': 0, 'outcome': 'wide'},
+    )
+    assert len(plays) == 1 and events['play_id'].tolist() == [1] * 5
+    assert plays.loc[0, ['events', 'passes', 'shots']].tolist() == [3, 2, 1]
