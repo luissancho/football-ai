@@ -2,7 +2,8 @@
 import numpy as np
 import pandas as pd
 
-from mtpy.lib.veo import ACTION_COLUMNS, ACTION_TEXT_COLUMNS, group_events
+from mtpy.lib.veo import (ACTION_COLUMNS, ACTION_TEXT_COLUMNS, EVENT_COLUMNS, EVENT_INTEGER_COLUMNS,
+                          EVENT_TEXT_COLUMNS, group_events)
 
 GAME = {'competition_id': 3, 'day': 12, 'id': 99, 'team_id': 1, 'team_rival_id': 2, 'loc': 'away',
         'score_team': 3, 'score_rival': 1}
@@ -123,3 +124,57 @@ def make_actions(*rows: dict) -> pd.DataFrame:
     for column in ACTION_INTEGER_COLUMNS:
         actions[column] = actions[column].astype('float64').astype('Int64')
     return actions
+
+
+EVENT_ROW_KEYS = ['event_type', 'event', 'success', 'outcome', 'dnum']
+EVENT_COPIED_COLUMNS = ['competition_id', 'day', 'game_id', 'event_id', 'action_id', 'team', 'player', 'split',
+                        'minute', 'second', 'action', 'team_id', 'position', 'num', 'cx', 'cy', 'dx', 'dy',
+                        'tsec', 'tsec_start', 'tsec_end']
+
+
+def make_game(*rows: dict) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Build the actions and the events of one synthetic game, from the same rows.
+
+    Every row is an action with the defaults of ``make_actions``. A row with ``event_type`` also gives an event
+    that copies its action's ``action_id``, ``event_id``, ``split``, ``minute``, ``second``, ``team``, ``team_id``,
+    ``num``, ``position``, ``cx``, ``cy``, ``dx``, ``dy``, ``tsec``, ``tsec_start`` and ``tsec_end``. The event
+    keys (``event_type``, ``event``, ``success``, ``outcome``, ``dnum``) go to the event only; ``event`` is
+    ``event_type`` when not given. ``sub_id`` numbers the events of each ``event_id`` from 1, ``tuple_id`` is the
+    ``action_id`` and ``dst`` and ``dadv`` are empty.
+
+    Parameters
+    ----------
+    *rows : dict
+        Values that override the defaults of each row, keyed by column of ``ACTION_COLUMNS`` or by event key.
+
+    Returns
+    -------
+    tuple[pd.DataFrame, pd.DataFrame]
+        The actions (columns ``ACTION_COLUMNS``) and the events (columns ``EVENT_COLUMNS``), both sorted by time.
+    """
+    actions = make_actions(*({key: value for key, value in row.items() if key not in EVENT_ROW_KEYS}
+                             for row in rows))
+    # make_actions sorts by tsec (stable): the same order gives the event keys of each row.
+    order = sorted(range(len(rows)), key=lambda i: rows[i].get('tsec', 10 + 10 * i))
+    data = []
+    for position, i in enumerate(order):
+        row = rows[i]
+        if 'event_type' not in row:
+            continue
+        event = {column: None for column in EVENT_COLUMNS}
+        for column in EVENT_COPIED_COLUMNS:
+            event[column] = actions.loc[position, column]
+        event.update({'event_type': row['event_type'], 'event': row.get('event', row['event_type']),
+                      'success': row.get('success'), 'outcome': row.get('outcome'), 'dnum': row.get('dnum')})
+        event['tuple_id'] = event['action_id']
+        data.append(event)
+
+    events = pd.DataFrame(data, columns=EVENT_COLUMNS)
+    events['sub_id'] = events.groupby('event_id').cumcount() + 1
+    for column in EVENT_COLUMNS:
+        if column in EVENT_INTEGER_COLUMNS:
+            events[column] = pd.to_numeric(events[column], errors='coerce').astype('float64').astype('Int64')
+        elif column not in EVENT_TEXT_COLUMNS:
+            events[column] = pd.to_numeric(events[column], errors='coerce').astype('float64')
+    return actions, events
+
