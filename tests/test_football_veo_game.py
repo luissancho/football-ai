@@ -435,3 +435,99 @@ def test_video_path_without_loc_says_why(loc):
     with pytest.raises(veo_game.VeoGameError) as error:
         veo_game.video_path(game)
     assert str(error.value) == 'El partido no tiene localía en teams_games: no se puede saber el nombre del vídeo'
+
+
+def hand_plays(*rows: dict) -> pd.DataFrame:
+    """Plays built by hand: each row gives `team_id`, `split`, `second_start`, `second_end` and, if wanted, other columns."""
+    data = []
+    for position, row in enumerate(rows, start=1):
+        play = {column: None for column in PLAY_COLUMNS}
+        play.update({'play_id': position, 'split': 0, 'play_type': 'positional'})
+        play.update(row)
+        if play['duration'] is None:
+            play['duration'] = play['second_end'] - play['second_start']
+        data.append(play)
+    return pd.DataFrame(data, columns=PLAY_COLUMNS)
+
+
+def test_possession_shares_the_time_of_the_plays_only():
+    """La posesión reparte solo el tiempo de jugada (no el del balón parado) entre los equipos, en el partido o en una parte."""
+    plays = hand_plays(
+        {'team_id': 1, 'second_start': 0, 'second_end': 30},
+        {'team_id': 2, 'second_start': 80, 'second_end': 90},
+        {'team_id': 2, 'split': 1, 'second_start': 2700, 'second_end': 2720},
+    )
+    assert veo_game.possession(plays).to_dict() == {1: 0.5, 2: 0.5}
+    assert veo_game.possession(plays, split=0).to_dict() == {1: 0.75, 2: 0.25}
+    assert veo_game.possession(plays, split=1).to_dict() == {2: 1.0}
+    assert veo_game.possession(plays.iloc[0:0]).empty
+
+
+def test_the_possession_strip_clips_plays_to_each_window_and_marks_shots():
+    """La franja recorta cada jugada a su tramo, y un gol del dorsal 9 del rival da -9 en `goal` y '9' en el texto."""
+    plays = hand_plays(
+        {'team_id': 1, 'second_start': 90, 'second_end': 150},
+        {'team_id': 2, 'second_start': 150, 'second_end': 170},
+    )
+    events = pd.DataFrame([
+        {'team_id': 1, 'split': 0, 'minute': 0, 'event_type': 'pass', 'num': 8, 'outcome': None},
+        {'team_id': 2, 'split': 0, 'minute': 3, 'event_type': 'shot', 'num': 9, 'outcome': 'goal'},
+        {'team_id': 1, 'split': 0, 'minute': 3, 'event_type': 'shot', 'num': 7, 'outcome': ''},
+    ])
+    values, annot = veo_game.possession_strip(plays, events, split=0, team_id=1, rival_id=2)
+
+    assert values.index.tolist() == [0, 1, 2, 3]
+    assert values.columns.tolist() == [1, 2, 'goal', 'saved', 'wide', '-']
+    team_col, rival_col = 1, 2
+    # Window 0-1 (seconds 0-120): team 1 has 30 s; window 2-3 (120-240): team 1 30 s, team 2 20 s.
+    assert values[team_col].tolist() == pytest.approx([1.0, 1.0, 0.6, 0.6])
+    assert values[rival_col].tolist() == [0.0, 0.0, 0.0, 0.0]
+    assert values.loc[3, 'goal'] == -9 and values.loc[3, '-'] == 7
+    assert annot.loc[3, 'goal'] == '9' and annot.loc[3, '-'] == '7' and annot.loc[0, 'goal'] == ''
+    assert annot[team_col].eq('').all()
+
+
+def test_a_shot_attack_ends_at_its_shot():
+    """Un ataque con tiro llega hasta el tiro: con dos tiros hay dos entradas y la primera se corta en el primero."""
+    events, plays = plays_of(
+        pass_by(1, num=8, tsec=10), {'team_id': 1, 'num': 9, 'event_type': 'shot', 'outcome': 'wide', 'tsec': 12},
+        pass_by(1, num=8, tsec=14),
+    )
+    attacks = veo_game.shot_attacks(events, plays, 1)
+    assert list(attacks) == ["0' | #9 | wide"]
+    only = attacks["0' | #9 | wide"]
+    assert only['events']['event_type'].tolist() == ['pass', 'shot']
+    assert only['highlight'] == [False, True]
+
+    events, plays = plays_of(
+        pass_by(1, num=8, tsec=10), {'team_id': 1, 'num': 9, 'event_type': 'shot', 'outcome': 'saved', 'tsec': 12},
+        {'team_id': 1, 'num': 10, 'event_type': 'shot', 'outcome': 'goal', 'tsec': 14},
+    )
+    attacks = veo_game.shot_attacks(events, plays, 1)
+    assert list(attacks) == ["0' | #9 | saved", "0' | #10 | goal"]
+    first, second = attacks.values()
+    assert len(first['events']) == 2 and first['highlight'] == [False, True]
+    assert len(second['events']) == 3 and second['highlight'] == [False, False, True]
+
+
+def test_play_clip_adds_the_margin_and_never_goes_below_zero():
+    """El clip de una jugada suma el margen por los dos lados y no baja de cero."""
+    plays = hand_plays({'team_id': 1, 'second_start': 1, 'second_end': 9, 'tsec_start': 1.0, 'tsec_end': 9.0},
+                       {'team_id': 1, 'second_start': 20, 'second_end': 30, 'tsec_start': 20.0, 'tsec_end': 30.0})
+    assert veo_game.play_clip(plays, 1) == (0.0, 11.0)
+    assert veo_game.play_clip(plays, 2, margin=5) == (15.0, 35.0)
+
+
+def test_the_review_list_has_every_counter_and_a_fixed_sample():
+    """La lista de revisión tiene todos los contraataques y una muestra fija de las demás, o todas si hay pocas."""
+    rows = [{'team_id': 1, 'second_start': 10 * i, 'second_end': 10 * i + 5,
+             'play_type': 'counter' if i in (3, 11) else 'positional', 'team': 'A', 'events': i} for i in range(30)]
+    plays = hand_plays(*rows)
+    first = veo_game.review_list(plays, n=5)
+    again = veo_game.review_list(plays, n=5)
+    assert first['play_id'].tolist() == again['play_id'].tolist()
+    assert len(first) == 7 and {4, 12} <= set(first['play_id'])
+    assert first['play_id'].is_monotonic_increasing
+    assert first.columns.tolist() == ['play_id', 'team', 'play_type', 'restart', 'end', 'tsec_start', 'tsec_end',
+                                      'events']
+    assert len(veo_game.review_list(plays, n=100)) == 30

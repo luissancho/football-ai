@@ -948,6 +948,216 @@ def recovery_contexts(events: pd.DataFrame, plays: pd.DataFrame, team_id: int,
     return _contexts(events, plays, team_id, recovered=True, in_half=rival_half)
 
 
+def _split_plays(plays: pd.DataFrame, split: Optional[int]) -> pd.DataFrame:
+    """
+    Take the plays of one half, or all of them.
+
+    Parameters
+    ----------
+    plays : pd.DataFrame
+        Plays of the game.
+    split : int, optional
+        Half to take; None takes the whole game.
+
+    Returns
+    -------
+    pd.DataFrame
+        The rows wanted.
+    """
+    return plays if split is None else plays[_as_key(plays['split']) == split]
+
+
+def possession(plays: pd.DataFrame, split: Optional[int] = None) -> pd.Series:
+    """
+    Share of the play time of each team; the time with the ball stopped counts for nobody.
+
+    Parameters
+    ----------
+    plays : pd.DataFrame
+        Plays of the game, with `team_id`, `split` and `duration`.
+    split : int, optional
+        Half to take; None takes the whole game.
+
+    Returns
+    -------
+    pd.Series
+        `duration` of the plays of each `team_id` (the index) over the total of the plays taken; empty when there
+        are no plays or they add no time.
+    """
+    rows = _split_plays(plays, split)
+    seconds = pd.to_numeric(rows['duration'], errors='coerce').astype('float64')
+    totals = seconds.groupby(_as_key(rows['team_id']).astype('float64')).sum()
+    totals.index = totals.index.astype(int)
+    total = totals.sum()
+    if rows.empty or total <= 0:
+        return pd.Series(dtype='float64')
+    return totals / total
+
+
+def possession_strip(plays: pd.DataFrame, events: pd.DataFrame, split: int, team_id: int, rival_id: int,
+                     window: int = 2) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    Possession by windows of minutes and the shots of each minute, for `dataviz.plot_series_mesh`.
+
+    Parameters
+    ----------
+    plays : pd.DataFrame
+        Plays of the game, with `team_id`, `split`, `second_start` and `second_end`.
+    events : pd.DataFrame
+        Veo events, with `split`, `minute`, `team_id`, `event_type`, `num` and `outcome`.
+    split : int
+        Half to draw.
+    team_id : int
+        Team drawn with positive values.
+    rival_id : int
+        Team drawn with negative values.
+    window : int
+        Minutes of each window; the first starts at the first minute of the half.
+
+    Returns
+    -------
+    tuple[pd.DataFrame, pd.DataFrame]
+        `(values, annot)`, indexed by the minutes from the first to the last with an event in the half. The columns
+        are `team_id`, `rival_id`, `goal`, `saved`, `wide` and `-`. In each window the plays count with their seconds
+        clipped to it; the team with more time puts its share of the two there, in every minute of the window,
+        positive for `team_id` and negative for `rival_id` (a tie goes to `team_id`). Each shot puts its shirt number
+        in the column of its outcome (`-` when it has none or another one), in its minute, positive for `team_id`
+        and negative for any other team; a shot without a number adds nothing, and of two shots of the same column
+        and minute the later wins. `annot` is the absolute value as text in the four shot columns and `''` elsewhere.
+    """
+    columns = [team_id, rival_id, 'goal', 'saved', 'wide', '-']
+    rows = events[_as_key(events['split']) == split]
+    minutes = pd.to_numeric(rows['minute'], errors='coerce').dropna().astype(int)
+    if minutes.empty:
+        empty = pd.DataFrame(columns=columns, dtype='float64')
+        return empty, empty.astype(str)
+    first, last = int(minutes.min()), int(minutes.max())
+    values = pd.DataFrame(0.0, index=range(first, last + 1), columns=columns)
+    annot = pd.DataFrame('', index=values.index, columns=columns)
+
+    chosen = _split_plays(plays, split)
+    start = pd.to_numeric(chosen['second_start'], errors='coerce').astype('float64')
+    end = pd.to_numeric(chosen['second_end'], errors='coerce').astype('float64')
+    teams = _as_key(chosen['team_id'])
+    for begin in range(first, last + 1, window):
+        low, high = begin * 60, (begin + window) * 60
+        inside = (end.clip(upper=high) - start.clip(lower=low)).clip(lower=0).fillna(0)
+        mine = inside[teams == team_id].sum()
+        theirs = inside[teams == rival_id].sum()
+        if mine + theirs <= 0:
+            continue
+        stripe = slice(begin, min(begin + window, last + 1) - 1)
+        if mine >= theirs:
+            values.loc[stripe, team_id] = mine / (mine + theirs)
+        else:
+            values.loc[stripe, rival_id] = -theirs / (mine + theirs)
+
+    for _, shot in rows[rows['event_type'] == 'shot'].iterrows():
+        shirt = pd.to_numeric(shot['num'], errors='coerce')
+        if pd.isna(shirt) or pd.isna(shot['minute']):
+            continue
+        outcome = shot['outcome'] if shot['outcome'] in ('goal', 'saved', 'wide') else '-'
+        sign = 1 if _as_key(pd.Series([shot['team_id']])).iloc[0] == team_id else -1
+        values.loc[int(shot['minute']), outcome] = sign * int(shirt)
+        annot.loc[int(shot['minute']), outcome] = str(int(shirt))
+    return values, annot
+
+
+def shot_attacks(events: pd.DataFrame, plays: pd.DataFrame, team_id: int) -> dict[str, dict]:
+    """
+    Each shot of a team inside a play of its own, with the events of the play up to that shot, to draw them.
+
+    Parameters
+    ----------
+    events : pd.DataFrame
+        Veo events with their play, as `load_game` gives them.
+    plays : pd.DataFrame
+        Plays of the game. Not read: the rows come from `events`; it keeps the calls alike to the other functions.
+    team_id : int
+        Team to take; the rows of its rival are passed through `flip`.
+
+    Returns
+    -------
+    dict[str, dict]
+        Keyed by the title, `"<minute>' | #<num> | <outcome>"` (`?` for a missing number, `-` for a missing minute or
+        outcome; a repeated title gets ` [jugada <play_id>]`), in the order of the plays and of the game. A play
+        with two shots gives two entries. Each value has `play_id`, `events` (the events of the play in the order of
+        the game up to the shot, included, with the rival flipped and a new index from 0) and `highlight` (one
+        boolean per row of `events`, True only in the shot).
+    """
+    taken = shots(events, team_id)
+    taken = taken[_as_key(taken['play_team_id']) == team_id].dropna(subset=['play_id'])
+    play_ids = list(dict.fromkeys(_as_key(taken['play_id']).astype(int)))
+
+    out = {}
+    for play_id in play_ids:
+        rows = _rows_of_plays(events, [play_id])
+        own = set(taken.index[_as_key(taken['play_id']) == play_id])
+        for position, index in enumerate(rows.index):
+            if index not in own:
+                continue
+            shot = rows.loc[index]
+            title = "{}' | #{} | {}".format(_number(shot['minute'], '-'), _number(shot['num'], '?'),
+                                            _text(shot['outcome'] or None))
+            if title in out:
+                title = '{} [jugada {}]'.format(title, play_id)
+            out[title] = {
+                'play_id': play_id,
+                'events': _flip_rival(rows.iloc[:position + 1], team_id).reset_index(drop=True),
+                'highlight': [False] * position + [True]
+            }
+    return out
+
+
+def play_clip(plays: pd.DataFrame, play_id: int, margin: float = 2.0) -> tuple[float, float]:
+    """
+    Seconds of the video that show a play, with a margin on both sides.
+
+    Parameters
+    ----------
+    plays : pd.DataFrame
+        Plays of the game, with `play_id`, `tsec_start` and `tsec_end`.
+    play_id : int
+        Play to take.
+    margin : float
+        Seconds to add before and after.
+
+    Returns
+    -------
+    tuple[float, float]
+        `(max(tsec_start - margin, 0), tsec_end + margin)`, to give to `utils.video_extract_event`.
+    """
+    play = plays[_as_key(plays['play_id']) == play_id].iloc[0]
+    return max(float(play['tsec_start']) - margin, 0.0), float(play['tsec_end']) + margin
+
+
+def review_list(plays: pd.DataFrame, n: int = 20, seed: int = 42) -> pd.DataFrame:
+    """
+    Plays to check by eye on the video: every counter attack and a fixed random sample of the others.
+
+    Parameters
+    ----------
+    plays : pd.DataFrame
+        Plays of the game.
+    n : int
+        Plays to take among the non-counter ones; all of them if there are fewer.
+    seed : int
+        Seed of the sample, so that two calls give the same list.
+
+    Returns
+    -------
+    pd.DataFrame
+        The plays chosen sorted by `play_id`, with `play_id`, `team`, `play_type`, `restart`, `end`, `tsec_start`,
+        `tsec_end` and `events`.
+    """
+    counter = plays['play_type'] == 'counter'
+    others = plays[~counter]
+    sample = others.sample(n=min(n, len(others)), random_state=seed)
+    chosen = plays[counter | plays.index.isin(sample.index)]
+    columns = ['play_id', 'team', 'play_type', 'restart', 'end', 'tsec_start', 'tsec_end', 'events']
+    return chosen.sort_values('play_id')[columns]
+
+
 def clip(events: pd.DataFrame, tsec: float, before: float = 5, after: float = 5) -> pd.DataFrame:
     """
     Events around a moment of the game.
