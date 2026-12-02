@@ -769,3 +769,39 @@ class CatapultSessions(Model):
         'decelerations_4': 'num',
         'decelerations_5': 'num'
     }
+
+
+class VeoGamesActions(Model):
+    """
+    Source model of a Veo events CSV: its 25 columns under the own names of ``mtpy.lib.veo.SOURCE_COLUMNS``.
+
+    It has no table; the order of the keys is that of ``SOURCE_COLUMNS``.
+    """
+
+    meta = {
+        'veo_id': 'str',
+        'match_id': 'str',
+        'team': 'str',
+        'event_type': 'str',
+        'outcome': 'int',
+        'period_id': 'int',
+        'period_time_ms': 'int',
+        'period_clock': 'str',
+        'video_time_ms': 'int',
+        'video_clock': 'str',
+        'x': 'num',
+        'z': 'num',
+        'player_jersey': 'int',
+        'created_at': 'str',
+        'modified_at': 'str',
+        'degree': 'num',
+        'distance': 'num',
+        'receiver_id': 'int',
+        'receiver_pts': 'num',
+        'receiver_time_ms': 'num',
+        'receiver_x': 'num',
+        'receiver_z': 'num',
+        'receiver_jersey': 'int',
+        'shot_outcome': 'str',
+        'assist': 'int'
+    }
