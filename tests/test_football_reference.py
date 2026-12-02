@@ -318,13 +318,29 @@ def test_veo_models_file_names_the_whole_vocabulary(fresh_app):
                                'interception', 'interception_pass', 'pickup']
     assert names['Outcomes'] == ['completed', 'loss', 'interception', 'out', 'foul', 'shot', 'goal', 'recovery',
                                  'posession', 'saved', 'wide', 'penalty']
+    assert names['PlayTypes'] == ['positional', 'counter', 'corner', 'free_kick', 'throwin', 'penalty']
     assert list(rows.columns) == reference.VEO_MODELS_COLUMNS
     veo_types = {'pass', 'possession', 'duel', 'FootballOutOfPlay', 'FootballThrowIn', 'interception', 'tackle',
                  'tackle_target', 'dribble_target', 'FootballFoul', 'dribble', 'FootballGoalKick', 'foul_target',
                  'FootballFreeKick', 'FootballShot', 'loose', 'save', 'FootballKickOff', 'FootballCornerKick',
                  'FootballGoal', 'FootballPenaltyKick'}
     assert set(rows.loc[rows['model'] == 'Actions', 'source']) == veo_types
-    assert rows.loc[rows['name'].isin(['foul', 'penalty', 'loss', 'out', 'wide']), 'sign'].eq('neg').all()
+    # PlayTypes queda fuera: su «penalty» es el penalti de una jugada a favor, no una falta cometida (signo pos).
+    negative = rows['model'].ne('PlayTypes') & rows['name'].isin(['foul', 'penalty', 'loss', 'out', 'wide'])
+    assert rows.loc[negative, 'sign'].eq('neg').all()
+
+
+def test_deduced_play_types_say_so_in_both_languages(fresh_app):
+    """Los tipos de jugada deducidos llevan «deducido» en ambos idiomas, y ninguna otra jugada lo lleva."""
+    rows = reference.read_veo_models(FileSystem(os.path.join(ROOT, 'data')))
+    plays = rows[rows['model'] == 'PlayTypes'].set_index('name')
+    assert plays.loc['positional', 'lang_es'].endswith('(deducido)')
+    assert plays.loc['counter', 'lang_es'].endswith('(deducido)')
+    assert plays.loc['positional', 'lang_en'].endswith('(deduced)')
+    assert plays.loc['counter', 'lang_en'].endswith('(deduced)')
+    others = plays.drop(['positional', 'counter'])
+    assert not others['lang_es'].str.contains('deducido').any()
+    assert not others['lang_en'].str.contains('deduced').any()
 
 
 def test_veo_models_labels_follow_the_review_of_the_draft(fresh_app):
@@ -397,7 +413,7 @@ def test_reference_writes_veo_models_after_the_season(veo_models_app):
     """Con el fichero en `data/`, `apply` envía competiciones, enlaces, partidos y por último las etiquetas, y el plan las cuenta."""
     dry = jobs.Reference()
     dry.dispatch(key='es-2627')
-    assert dry.lines[5] == 'Etiquetas de Veo nuevas o cambiadas: 55' and veo_models_app.db.statements == []
+    assert dry.lines[5] == 'Etiquetas de Veo nuevas o cambiadas: 61' and veo_models_app.db.statements == []
     job = jobs.Reference()
     job.dispatch(key='es-2627', apply=True)
     competitions, links, games, labels = veo_models_app.db.statements
