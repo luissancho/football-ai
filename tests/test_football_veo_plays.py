@@ -344,7 +344,8 @@ def counter_rows(previous_end: str | None = None, start_cx: float = 40, arrival:
 
     The play of team 2 starts at 10 s; team 1 recovers the ball at 20 s at ``start_cx``, gives ``passes - 1``
     completed passes from 21 s, two seconds apart, and at 30 s one more, completed, to ``dx`` 75, that arrives at
-    ``arrival``; an ``out_of_play`` at 40 s ends the play.
+    ``arrival``; two more completed passes, at 34 and 37 s, come after it, and an ``out_of_play`` at 40 s ends the
+    play.
 
     Parameters
     ----------
@@ -369,6 +370,7 @@ def counter_rows(previous_end: str | None = None, start_cx: float = 40, arrival:
                  'success': 1, 'outcome': 'recovery'})
     rows += [{'tsec': 21 + 2 * k, 'cx': 45, 'event_type': 'pass', 'success': 1} for k in range(passes - 1)]
     rows.append({'tsec': 30, 'tsec_end': arrival, 'cx': 60, 'dx': 75, 'event_type': 'pass', 'success': 1})
+    rows += [{'tsec': tsec, 'cx': 50, 'event_type': 'pass', 'success': 1} for tsec in [34, 37]]
     rows.append({'action': 'out_of_play', 'tsec': 40})
     return rows
 
@@ -379,6 +381,7 @@ def test_a_quick_recovery_that_reaches_the_final_third_is_a_counter():
     assert plays['team_id'].tolist() == [2, 1]
     assert plays.loc[0, 'end'] == 'rival'
     play = plays.loc[1]
+    assert play['passes'] == 6
     assert play['play_type'] == 'counter'
     assert play['start_cx'] == 40 and play['third_seconds'] == pytest.approx(12)
     assert events.loc[events['play_id'] == 2, 'play_type'].eq('counter').all()
