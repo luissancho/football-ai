@@ -1,4 +1,4 @@
-"""Load one Veo game for a notebook: the game, its players, its actions and events, and the labels."""
+"""Load one Veo game for a notebook: the game, its players, its actions, events and plays, and the labels."""
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -6,6 +6,7 @@ import pandas as pd
 
 from ..models import football as models
 from .utils import get_team_game
+from .veo_plays import EVENT_PLAY_COLUMNS, HALF_LINE, PLAY_COLUMNS, VeoPlaysError, build_plays
 
 PLAYER_COLUMNS = ['player', 'player_id', 'started', 'minutes']
 
@@ -28,9 +29,12 @@ class VeoGame:
     actions : pd.DataFrame
         Veo actions of the game, with the players attached.
     events : pd.DataFrame
-        Veo events of the game, with the players attached.
+        Veo events of the game, with the players attached and the columns of `EVENT_PLAY_COLUMNS` (empty outside
+        every play, and in every event when the plays could not be worked out).
     labels : dict
         `labels[model][name]`, the text of `name` in the chosen language.
+    plays : pd.DataFrame
+        Plays of the game (`build_plays`), columns `PLAY_COLUMNS`; empty when they could not be worked out.
     warnings : list
         Warnings found while loading, in Spanish.
     """
@@ -40,6 +44,7 @@ class VeoGame:
     actions: pd.DataFrame
     events: pd.DataFrame
     labels: dict[str, dict[str, str]]
+    plays: pd.DataFrame = field(default_factory=lambda: pd.DataFrame(columns=PLAY_COLUMNS))
     warnings: list[str] = field(default_factory=list)
 
 
@@ -184,11 +189,36 @@ def label(labels: dict, model: str, name: str) -> str:
     return labels.get(model, {}).get(name, name)
 
 
+def _without_plays(events: pd.DataFrame) -> pd.DataFrame:
+    """
+    Add the columns of `EVENT_PLAY_COLUMNS` to events, empty, as `build_plays` leaves them outside every play.
+
+    Parameters
+    ----------
+    events : pd.DataFrame
+        Veo events.
+
+    Returns
+    -------
+    pd.DataFrame
+        A copy of `events` with `play_id` and `play_team_id` as missing `Int64` and `play_type` and `play_outcome`
+        as None.
+    """
+    out = events.copy()
+    for column in EVENT_PLAY_COLUMNS:
+        if column in ('play_id', 'play_team_id'):
+            out[column] = pd.Series(pd.NA, index=out.index, dtype='Int64')
+        else:
+            out[column] = None
+    return out
+
+
 def load_game(competition: str, day: int, team: str, lang: str = 'es') -> VeoGame:
     """
-    Load a game of one team with its players, Veo actions and events, and the labels.
+    Load a game of one team with its players, Veo actions, events and plays, and the labels.
 
-    Reads the database; the filters of actions and events are those of `VeoGamesEvents.read_task`.
+    Reads the database; the filters of actions and events are those of `VeoGamesEvents.read_task`. The plays come
+    from `build_plays`; when it fails, the game is loaded without plays and with a warning.
 
     Parameters
     ----------
@@ -260,12 +290,25 @@ def load_game(competition: str, day: int, team: str, lang: str = 'es') -> VeoGam
                 for _, row in rows.iterrows()
             }
 
+    actions = attach_players(actions, players)
+    events = attach_players(events, players)
+    try:
+        plays, events = build_plays(actions, events)
+    except VeoPlaysError as error:
+        warn('No se han podido calcular las jugadas: {}'.format(error))
+        plays = pd.DataFrame(columns=PLAY_COLUMNS)
+        events = _without_plays(events)
+    else:
+        if plays.empty:
+            warn('El partido no tiene jugadas: ningún evento de posesión ni saque abre una')
+
     return VeoGame(
         game=game,
         players=players,
-        actions=attach_players(actions, players),
-        events=attach_players(events, players),
+        actions=actions,
+        events=events,
         labels=labels,
+        plays=plays,
         warnings=warnings
     )
 
@@ -461,44 +504,151 @@ def pass_network(events: pd.DataFrame, team_id: int, min_count: int = 1) -> tupl
     return nodes[['cx', 'cy', 'passes', 'started']], edges
 
 
-def losses(events: pd.DataFrame, team_id: int) -> pd.DataFrame:
+def _in_order(events: pd.DataFrame) -> pd.DataFrame:
     """
-    Events of a team whose outcome is a loss of the ball.
+    Sort events in the order of the game.
 
     Parameters
     ----------
     events : pd.DataFrame
-        Veo events.
+        Veo events, with `action_id`.
+
+    Returns
+    -------
+    pd.DataFrame
+        The rows sorted by `action_id`, keeping their order within an action, with their index.
+    """
+    return events.sort_values('action_id', kind='stable')
+
+
+def _neighbour_plays(plays: pd.DataFrame) -> pd.DataFrame:
+    """
+    Give each play the previous and the next play of its half.
+
+    Parameters
+    ----------
+    plays : pd.DataFrame
+        Plays of the game, columns `PLAY_COLUMNS`.
+
+    Returns
+    -------
+    pd.DataFrame
+        `plays` sorted by `play_id`, with `previous_id` and `previous_end` (the `play_id` and `end` of the previous
+        play of the same `split`) and `next_id` and `next_outcome` (the `play_id` and `outcome` of the next one),
+        empty when there is none.
+    """
+    out = plays.sort_values('play_id', kind='stable').copy()
+    halves = out.groupby('split', sort=False)
+    out['previous_id'] = halves['play_id'].shift(1)
+    out['previous_end'] = halves['end'].shift(1)
+    out['next_id'] = halves['play_id'].shift(-1)
+    out['next_outcome'] = halves['outcome'].shift(-1)
+    return out
+
+
+def _play_event(events: pd.DataFrame, play_id: int, team_id: int, last: bool) -> pd.DataFrame:
+    """
+    Take the first or the last event of a team in one play.
+
+    Parameters
+    ----------
+    events : pd.DataFrame
+        Veo events with their play (`play_id`) and `action_id`.
+    play_id : int
+        Play to look in.
+    team_id : int
+        Team whose event is taken.
+    last : bool
+        True for the last event, False for the first.
+
+    Returns
+    -------
+    pd.DataFrame
+        That event as a one-row frame with its index, or no rows when the team has no event in the play.
+    """
+    rows = _in_order(_team_events(events[_as_key(events['play_id']) == play_id], team_id))
+    return rows.tail(1) if last else rows.head(1)
+
+
+def _plays_events(events: pd.DataFrame, plays: pd.DataFrame, team_id: int, recovered: bool) -> pd.DataFrame:
+    """
+    Take the event of each loss or each recovery of a team.
+
+    Parameters
+    ----------
+    events : pd.DataFrame
+        Veo events with their play.
+    plays : pd.DataFrame
+        Plays of the game.
+    team_id : int
+        Team to take.
+    recovered : bool
+        True for the recoveries (plays of the team whose previous play in the half ends with `rival`, by their
+        first event of the team), False for the losses (plays of the team that end with `rival`, by their last
+        event of the team).
+
+    Returns
+    -------
+    pd.DataFrame
+        One row of `events` per loss or recovery, in the order of the plays, with their index (which must not
+        repeat labels). A play without an event of the team gives no row.
+    """
+    neighbours = _neighbour_plays(plays)
+    own = neighbours[_as_key(neighbours['team_id']) == team_id]
+    ends = own['previous_end'] if recovered else own['end']
+    chosen = own.loc[ends == 'rival', 'play_id']
+    picked = []
+    for play_id in chosen:
+        picked.extend(_play_event(events, int(play_id), team_id, last=not recovered).index)
+    return events.loc[picked]
+
+
+def losses(events: pd.DataFrame, plays: pd.DataFrame, team_id: int) -> pd.DataFrame:
+    """
+    Event of each loss of the ball of a team, deduced from the plays.
+
+    A loss is a play of the team that ends with `end` = `rival`; its event is the last event of the team in it.
+    Each loss of a team is a recovery of the other (`recoveries`).
+
+    Parameters
+    ----------
+    events : pd.DataFrame
+        Veo events with their play, as `load_game` gives them.
+    plays : pd.DataFrame
+        Plays of the game, as `load_game` gives them.
     team_id : int
         Team to take.
 
     Returns
     -------
     pd.DataFrame
-        The rows with `outcome` = `loss`.
+        One row of `events` per loss, in the order of the plays, with their index.
     """
-    rows = _team_events(events, team_id)
-    return rows[rows['outcome'] == 'loss']
+    return _plays_events(events, plays, team_id, recovered=False)
 
 
-def recoveries(events: pd.DataFrame, team_id: int) -> pd.DataFrame:
+def recoveries(events: pd.DataFrame, plays: pd.DataFrame, team_id: int) -> pd.DataFrame:
     """
-    Events of a team whose outcome is a recovery of the ball.
+    Event of each recovery of the ball of a team, deduced from the plays.
+
+    A recovery is a play of the team whose previous play in the same half ends with `end` = `rival`: the ball was
+    won in play, with no stoppage between both. Its event is the first event of the team in it.
 
     Parameters
     ----------
     events : pd.DataFrame
-        Veo events.
+        Veo events with their play, as `load_game` gives them.
+    plays : pd.DataFrame
+        Plays of the game, as `load_game` gives them.
     team_id : int
         Team to take.
 
     Returns
     -------
     pd.DataFrame
-        The rows with `outcome` = `recovery`.
+        One row of `events` per recovery, in the order of the plays, with their index.
     """
-    rows = _team_events(events, team_id)
-    return rows[rows['outcome'] == 'recovery']
+    return _plays_events(events, plays, team_id, recovered=True)
 
 
 def shots(events: pd.DataFrame, team_id: int) -> pd.DataFrame:
@@ -540,6 +690,219 @@ def flip(frame: pd.DataFrame) -> pd.DataFrame:
         if column in out:
             out[column] = size - out[column]
     return out
+
+
+def _rows_of_plays(events: pd.DataFrame, play_ids: list[int]) -> pd.DataFrame:
+    """
+    Take the events of some plays, play by play and in the order of the game within each.
+
+    Parameters
+    ----------
+    events : pd.DataFrame
+        Veo events with their play.
+    play_ids : list[int]
+        Plays to take, in the order wanted.
+
+    Returns
+    -------
+    pd.DataFrame
+        The rows of those plays, with their index.
+    """
+    rank = {int(play_id): position for position, play_id in enumerate(play_ids)}
+    rows = events[_as_key(events['play_id']).isin(list(rank))]
+    order = _as_key(rows['play_id']).map(rank)
+    return _in_order(rows.assign(_rank=order)).sort_values('_rank', kind='stable').drop(columns='_rank')
+
+
+def _flip_rival(rows: pd.DataFrame, team_id: int) -> pd.DataFrame:
+    """
+    Turn the rows of the rival of a team half a turn, so that both teams share the pitch of that team.
+
+    Parameters
+    ----------
+    rows : pd.DataFrame
+        Veo events, with `team_id`, `cx` and `cy` and, optionally, `dx` and `dy`.
+    team_id : int
+        Team whose rows stay as they are; rows without a team stay too.
+
+    Returns
+    -------
+    pd.DataFrame
+        A copy of `rows`, with the rows of any other team passed through `flip`.
+    """
+    teams = _as_key(rows['team_id'])
+    rival = (teams.notna() & (teams != team_id)).fillna(False).astype(bool)
+    out = rows.copy()
+    if rival.any():
+        flipped = flip(rows.loc[rival])
+        columns = [column for column in ('cx', 'cy', 'dx', 'dy') if column in out]
+        out.loc[rival, columns] = flipped[columns]
+    return out
+
+
+def play_events(events: pd.DataFrame, plays: pd.DataFrame, play_ids: list[int], team_id: int) -> pd.DataFrame:
+    """
+    Events of one or more plays, ready for `utils.plot_pitch_clip`.
+
+    Parameters
+    ----------
+    events : pd.DataFrame
+        Veo events with their play, as `load_game` gives them.
+    plays : pd.DataFrame
+        Plays of the game. Not read: the rows come from `events`; it keeps the calls alike to the other functions.
+    play_ids : list[int]
+        Plays to take, in the order wanted.
+    team_id : int
+        Team whose sense of attack is kept; the rows of its rival are passed through `flip`.
+
+    Returns
+    -------
+    pd.DataFrame
+        The events of those plays, play by play and in the order of the game within each, with every column of
+        `events` (those of `plot_pitch_clip` among them) and a new index from 0.
+    """
+    return _flip_rival(_rows_of_plays(events, play_ids), team_id).reset_index(drop=True)
+
+
+def _number(value: object, missing: str) -> str:
+    """
+    Write a minute or a shirt number for a title.
+
+    Parameters
+    ----------
+    value : object
+        The number, possibly missing.
+    missing : str
+        Text for a missing number.
+
+    Returns
+    -------
+    str
+        The number as an integer, or `missing`.
+    """
+    return missing if value is None or pd.isna(value) else str(int(value))
+
+
+def _text(value: object) -> str:
+    """
+    Write a name for a title.
+
+    Parameters
+    ----------
+    value : object
+        The name, possibly missing.
+
+    Returns
+    -------
+    str
+        The name, or `-` when it is missing.
+    """
+    return '-' if value is None or pd.isna(value) else str(value)
+
+
+def _contexts(events: pd.DataFrame, plays: pd.DataFrame, team_id: int, recovered: bool,
+              in_half: bool) -> dict[str, dict]:
+    """
+    Build the contexts of the losses or the recoveries of a team.
+
+    Parameters
+    ----------
+    events : pd.DataFrame
+        Veo events with their play.
+    plays : pd.DataFrame
+        Plays of the game.
+    team_id : int
+        Team to take.
+    recovered : bool
+        True for the recoveries (the previous play and their own), False for the losses (their own play and the
+        next one of the same half).
+    in_half : bool
+        Keep only the losses with `cx` < `HALF_LINE` or the recoveries with `cx` >= `HALF_LINE`.
+
+    Returns
+    -------
+    dict[str, dict]
+        See `loss_contexts` and `recovery_contexts`.
+    """
+    neighbours = _neighbour_plays(plays).set_index('play_id', drop=False)
+    chosen = _plays_events(events, plays, team_id, recovered)
+    if in_half:
+        cx = pd.to_numeric(chosen['cx'], errors='coerce')
+        chosen = chosen[cx >= HALF_LINE] if recovered else chosen[cx < HALF_LINE]
+
+    out = {}
+    for index, row in chosen.iterrows():
+        play_id = int(row['play_id'])
+        play = neighbours.loc[play_id]
+        if recovered:
+            play_ids = [int(play['previous_id']), play_id]
+            title = "{}' | #{} | {} ({})".format(_number(row['minute'], '-'), _number(row['num'], '?'),
+                                                 _text(row['event']), _text(play['outcome']))
+        else:
+            play_ids = [play_id] if pd.isna(play['next_id']) else [play_id, int(play['next_id'])]
+            title = "{}' | #{} | {} -> {}".format(_number(row['minute'], '-'), _number(row['num'], '?'),
+                                                  _text(row['event']), _text(play['next_outcome']))
+        if title in out:
+            title = '{} [jugada {}]'.format(title, play_id)
+        out[title] = {
+            'play_id': play_id,
+            'events': play_events(events, plays, play_ids, team_id),
+            'highlight': (_rows_of_plays(events, play_ids).index == index).tolist()
+        }
+    return out
+
+
+def loss_contexts(events: pd.DataFrame, plays: pd.DataFrame, team_id: int, own_half: bool = True) -> dict[str, dict]:
+    """
+    Each loss of a team with its play and the next play of the same half, to draw them.
+
+    Parameters
+    ----------
+    events : pd.DataFrame
+        Veo events with their play, as `load_game` gives them.
+    plays : pd.DataFrame
+        Plays of the game, as `load_game` gives them.
+    team_id : int
+        Team to take; the rows of its rival are passed through `flip`.
+    own_half : bool
+        Keep only the losses whose event starts in the team's own half (`cx` < `HALF_LINE`).
+
+    Returns
+    -------
+    dict[str, dict]
+        Keyed by the title, `"<minute>' | #<num> | <event> -> <outcome of the next play>"` (`?` for a missing
+        number, `-` for a missing outcome or next play; a repeated title gets ` [jugada <play_id>]`), in the
+        order of the plays. Each value has `play_id` (the play of the loss), `events` (as `play_events` gives them)
+        and `highlight` (one boolean per row of `events`, True only in the event of the loss).
+    """
+    return _contexts(events, plays, team_id, recovered=False, in_half=own_half)
+
+
+def recovery_contexts(events: pd.DataFrame, plays: pd.DataFrame, team_id: int,
+                      rival_half: bool = True) -> dict[str, dict]:
+    """
+    Each recovery of a team with the previous play and its own, to draw them.
+
+    Parameters
+    ----------
+    events : pd.DataFrame
+        Veo events with their play, as `load_game` gives them.
+    plays : pd.DataFrame
+        Plays of the game, as `load_game` gives them.
+    team_id : int
+        Team to take; the rows of its rival are passed through `flip`.
+    rival_half : bool
+        Keep only the recoveries whose event is in the rival's half (`cx` >= `HALF_LINE`).
+
+    Returns
+    -------
+    dict[str, dict]
+        Keyed by the title, `"<minute>' | #<num> | <event> (<outcome of its play>)"` (`?` for a missing number,
+        `-` for a missing outcome; a repeated title gets ` [jugada <play_id>]`), in the order of the plays. Each
+        value has `play_id` (the play of the recovery), `events` (as `play_events` gives them) and `highlight` (one
+        boolean per row of `events`, True only in the event of the recovery).
+    """
+    return _contexts(events, plays, team_id, recovered=True, in_half=rival_half)
 
 
 def clip(events: pd.DataFrame, tsec: float, before: float = 5, after: float = 5) -> pd.DataFrame:

@@ -3,8 +3,9 @@ import pandas as pd
 import pytest
 
 from mtpy.lib import veo, veo_game
+from mtpy.lib.veo_plays import PLAY_COLUMNS, build_plays
 from mtpy.models import football as models
-from tests.veo_samples import GAME, make_actions
+from tests.veo_samples import GAME, make_actions, make_game
 
 PLAYER_COLUMNS = ['team_id', 'num', 'player_id', 'player', 'started', 'minutes']
 
@@ -86,7 +87,7 @@ def test_label_falls_back_to_the_internal_name():
 
 def test_load_game_brings_game_players_events_and_labels(fresh_app, monkeypatch):
     """La carga junta el partido, sus jugadores, sus eventos con nombre y las etiquetas en el idioma pedido."""
-    actions = make_actions({'num': 8}, {'num': 77, 'team_id': 2})
+    actions = make_actions({'num': 8, 'outcome': 1}, {'num': 77, 'team_id': 2, 'outcome': 1})
     events = veo.build_events(actions)
     labels = pd.DataFrame({'model': ['Actions', 'Actions'], 'name': ['pass', 'shot'],
                            'lang_en': ['Pass', 'Shot'], 'lang_es': ['Pase', None]})
@@ -117,7 +118,7 @@ def test_load_game_without_events_says_what_to_run(fresh_app, monkeypatch):
 
 def test_load_game_without_players_warns_and_goes_on_with_numbers(fresh_app, monkeypatch, capsys):
     """Sin `games_players` del partido, se avisa y los eventos quedan solo con dorsal."""
-    actions = make_actions({'num': 8})
+    actions = make_actions({'num': 8, 'outcome': 1})
     stub_database(monkeypatch, pd.DataFrame(columns=PLAYER_COLUMNS), actions, veo.build_events(actions),
                   pd.DataFrame(), {})
 
@@ -128,6 +129,47 @@ def test_load_game_without_players_warns_and_goes_on_with_numbers(fresh_app, mon
     assert loaded.warnings == [no_players, no_labels]
     assert no_players in capsys.readouterr().out
     assert loaded.events['player'].isna().all() and loaded.events['num'].notna().all()
+
+
+def test_load_game_brings_the_plays_and_the_play_of_each_event(fresh_app, monkeypatch):
+    """La carga trae las jugadas del partido y cada evento con su jugada."""
+    actions, events = make_game({'event_type': 'pass', 'success': 1},
+                                {'team_id': 2, 'num': 5, 'event_type': 'pass', 'success': 1},
+                                {'event_type': 'pass', 'success': 1})
+    stub_database(monkeypatch, make_players(), actions, events, pd.DataFrame(), {})
+
+    loaded = veo_game.load_game('es-2627-5-3', 12, 'LAR')
+
+    assert list(loaded.plays.columns) == PLAY_COLUMNS
+    assert loaded.plays['team_id'].tolist() == [1, 2, 1]
+    assert loaded.events['play_id'].tolist() == [1, 2, 3]
+    assert loaded.events['play_team_id'].tolist() == [1, 2, 1]
+    assert not any('jugadas' in warning for warning in loaded.warnings)
+
+
+def test_load_game_without_actions_warns_and_goes_on_without_plays(fresh_app, monkeypatch, capsys):
+    """Sin acciones no se pueden calcular las jugadas: se avisa y se sigue con los eventos intactos y sin jugadas."""
+    _, events = make_game({'event_type': 'pass', 'success': 1}, {'team_id': 2, 'event_type': 'pass', 'success': 1})
+    stub_database(monkeypatch, make_players(), pd.DataFrame(), events, pd.DataFrame(), {})
+
+    loaded = veo_game.load_game('es-2627-5-3', 12, 'LAR')
+
+    assert loaded.plays.empty and list(loaded.plays.columns) == PLAY_COLUMNS
+    warned = [warning for warning in loaded.warnings if warning.startswith('No se han podido calcular las jugadas')]
+    assert len(warned) == 1 and warned[0] in capsys.readouterr().out
+    assert loaded.events['event_id'].tolist() == events['event_id'].tolist()
+    assert loaded.events[['play_id', 'play_team_id', 'play_type', 'play_outcome']].isna().all().all()
+
+
+def test_load_game_warns_when_the_game_has_no_plays(fresh_app, monkeypatch):
+    """Un partido sin ningún evento de posesión ni saque no tiene jugadas, y la carga lo avisa."""
+    actions, events = make_game({'event_type': 'pass', 'success': 0}, {'team_id': 2, 'event_type': 'pass', 'success': 0})
+    stub_database(monkeypatch, make_players(), actions, events, pd.DataFrame(), {})
+
+    loaded = veo_game.load_game('es-2627-5-3', 12, 'LAR')
+
+    assert loaded.plays.empty and list(loaded.plays.columns) == PLAY_COLUMNS
+    assert any('no tiene jugadas' in warning for warning in loaded.warnings)
 
 
 def make_frame(rows: list[dict]) -> pd.DataFrame:
@@ -203,18 +245,123 @@ def test_pass_network_counts_pairs_and_filters_by_min_count():
     assert nodes.loc[9, ['cx', 'cy', 'passes', 'started']].tolist() == [60, 40, 3, 0]
 
 
-def test_losses_recoveries_and_shots_pick_their_events_by_team():
-    """Pérdidas, recuperaciones y tiros son los eventos de ese equipo con ese desenlace o tipo."""
+def test_shots_pick_the_shots_of_the_team():
+    """Los tiros de un equipo son sus eventos de tipo tiro, sea cual sea su desenlace."""
     events = make_frame([
         {'event_type': 'pass', 'outcome': 'loss', 'team_id': 1},
-        {'event_type': 'duel', 'outcome': 'recovery', 'team_id': 1},
         {'event_type': 'shot', 'outcome': 'goal', 'team_id': 1},
         {'event_type': 'shot', 'outcome': 'wide', 'team_id': 2},
-        {'event_type': 'pass', 'outcome': 'loss', 'team_id': 2},
     ])
-    assert veo_game.losses(events, 1).index.tolist() == [0]
-    assert veo_game.recoveries(events, 1).index.tolist() == [1]
-    assert veo_game.shots(events, 1).index.tolist() == [2]
+    assert veo_game.shots(events, 1).index.tolist() == [1]
+    assert veo_game.shots(events, 2).index.tolist() == [2]
+
+
+def pass_by(team_id: int, success: int = 1, **row) -> dict:
+    """One row of `make_game`: a pass of `team_id` with that `success`, plus the given keys."""
+    return {'team_id': team_id, 'event_type': 'pass', 'success': success, **row}
+
+
+def plays_of(*rows: dict) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """The plays and the events with their play of a synthetic game built by `make_game`."""
+    plays, events = build_plays(*make_game(*rows))
+    return events, plays
+
+
+def test_every_loss_of_a_team_is_a_recovery_of_the_other():
+    """Cada pérdida de un equipo es una recuperación del otro, y la jugada que empieza tras una parada no es recuperación."""
+    events, plays = plays_of(pass_by(1), pass_by(2), pass_by(1), pass_by(2), pass_by(1),
+                             {'team_id': 1, 'action': 'out_of_play'}, pass_by(2))
+    assert plays['end'].tolist() == ['rival', 'rival', 'rival', 'rival', 'out_of_play', 'period_end']
+
+    for team_id, rival_id in [(1, 2), (2, 1)]:
+        assert len(veo_game.losses(events, plays, team_id)) == len(veo_game.recoveries(events, plays, rival_id)) == 2
+    assert veo_game.losses(events, plays, 1)['play_id'].tolist() == [1, 3]
+    assert veo_game.recoveries(events, plays, 2)['play_id'].tolist() == [2, 4]
+    assert 6 not in veo_game.recoveries(events, plays, 2)['play_id'].tolist()
+
+
+def test_losses_and_recoveries_include_intercepted_passes_and_won_loose_balls():
+    """Un pase interceptado es pérdida y un balón suelto ganado que abre jugada es recuperación, aunque su outcome no lo diga."""
+    events, plays = plays_of(
+        pass_by(1),
+        pass_by(1, 0, outcome='interception'),
+        {'team_id': 2, 'event_type': 'interception', 'success': 1},
+        pass_by(2, 0),
+        {'team_id': 1, 'event_type': 'pickup', 'success': 1, 'outcome': 'posession'},
+        pass_by(1, 0),
+        {'team_id': 2, 'event_type': 'pickup', 'success': 1, 'outcome': 'posession'},
+    )
+    losses = veo_game.losses(events, plays, 1)
+    recoveries = veo_game.recoveries(events, plays, 2)
+    assert losses.index.tolist() == [1, 5] and losses['outcome'].tolist()[0] == 'interception'
+    assert recoveries.index.tolist() == [2, 6] and recoveries['outcome'].tolist()[1] == 'posession'
+
+
+def loss_game() -> tuple[pd.DataFrame, pd.DataFrame]:
+    """A game in which team 1 loses the ball with a pass of #10 at minute 10 and team 2 shoots wide after it."""
+    return plays_of(
+        pass_by(1, num=8, cx=30, tsec=600),
+        pass_by(1, 0, num=10, cx=40, cy=20, tsec=605, outcome='interception'),
+        {'team_id': 2, 'num': 5, 'event_type': 'interception', 'success': 1, 'cx': 60, 'cy': 30, 'tsec': 610},
+        {'team_id': 2, 'num': 9, 'event_type': 'shot', 'outcome': 'wide', 'cx': 90, 'cy': 34, 'tsec': 615},
+        {'team_id': 1, 'num': 1, 'event_type': 'pickup', 'success': 1, 'tsec': 620},
+    )
+
+
+def test_a_loss_context_shows_its_play_and_the_next_one():
+    """El contexto de una pérdida es su jugada y la siguiente, con la pérdida señalada y el rival volteado."""
+    events, plays = loss_game()
+    contexts = veo_game.loss_contexts(events, plays, 1)
+
+    assert list(contexts) == ["10' | #10 | pass -> wide"]
+    context = contexts["10' | #10 | pass -> wide"]
+    assert context['play_id'] == 1
+    assert context['events']['play_id'].tolist() == [1, 1, 2, 2]
+    assert context['highlight'] == [False, True, False, False]
+    assert context['events']['cx'].tolist() == [30, 40, 105 - 60, 105 - 90]
+    assert context['events']['cy'].tolist() == [34, 20, 68 - 30, 68 - 34]
+
+
+def test_a_recovery_context_shows_the_previous_play_and_its_own():
+    """El contexto de una recuperación es la jugada anterior y la suya, con la recuperación señalada y el rival volteado."""
+    events, plays = loss_game()
+    contexts = veo_game.recovery_contexts(events, plays, 2)
+
+    assert list(contexts) == ["10' | #5 | interception (wide)"]
+    context = contexts["10' | #5 | interception (wide)"]
+    assert context['play_id'] == 2
+    assert context['events']['play_id'].tolist() == [1, 1, 2, 2]
+    assert context['highlight'] == [False, False, True, False]
+    assert context['events']['cx'].tolist() == [105 - 30, 105 - 40, 60, 90]
+
+
+def test_a_loss_without_a_next_play_comes_alone():
+    """Una pérdida sin jugada siguiente en su parte sale sola, con un guion como desenlace y el dorsal vacío como ?."""
+    events, plays = plays_of(pass_by(1, num=None, tsec=60), pass_by(2, tsec=65), pass_by(1, split=1, tsec=3000))
+    # build_plays always opens the play that ends the previous one with `rival`: the case is built by leaving it out.
+    plays = plays[plays['play_id'] != 2]
+    events = events[events['play_id'] != 2]
+
+    contexts = veo_game.loss_contexts(events, plays, 1)
+
+    assert list(contexts) == ["1' | #? | pass -> -"]
+    assert contexts["1' | #? | pass -> -"]['events']['play_id'].tolist() == [1]
+    assert contexts["1' | #? | pass -> -"]['highlight'] == [True]
+
+
+def test_contexts_filter_by_half_with_the_event_origin():
+    """Los contextos se filtran por el origen del evento: campo propio por debajo de 52,5 y campo rival desde 52,5."""
+    events, plays = plays_of(
+        pass_by(1, num=4, cx=52.4),
+        {'team_id': 2, 'num': 7, 'event_type': 'interception', 'success': 1, 'cx': 52.4},
+        pass_by(2, 0, num=7),
+        pass_by(1, num=6, cx=52.5),
+        {'team_id': 2, 'num': 9, 'event_type': 'interception', 'success': 1, 'cx': 52.5},
+    )
+    assert [context['play_id'] for context in veo_game.loss_contexts(events, plays, 1).values()] == [1]
+    assert [context['play_id'] for context in veo_game.loss_contexts(events, plays, 1, own_half=False).values()] == [1, 3]
+    assert [context['play_id'] for context in veo_game.recovery_contexts(events, plays, 2).values()] == [4]
+    assert [context['play_id'] for context in veo_game.recovery_contexts(events, plays, 2, rival_half=False).values()] == [2, 4]
 
 
 def test_flip_mirrors_both_ends_of_each_event():
