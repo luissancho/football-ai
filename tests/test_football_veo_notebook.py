@@ -9,8 +9,8 @@ import pytest
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 NOTEBOOK = os.path.join(ROOT, 'notebooks', 'VeoEventsGame.ipynb')
 SECTIONS = [
-    '## Datos', '## Resumen', '## Mapas', '## Jugador', '## Pases', '## Pérdidas y recuperaciones', '## Tiros',
-    '## Clips'
+    '## Datos', '## Resumen', '## Mapas', '## Jugador', '## Pases', '## Posesión', '## Pérdidas y recuperaciones',
+    '## Tiros', '## Clips', '## Revisión de jugadas'
 ]
 FORBIDDEN = ['mtpy.lib.football', 'mtpy.helpers', 'mtpy.lib.instat']
 
@@ -32,14 +32,33 @@ def code_trees() -> list[ast.Module]:
     return trees
 
 
-def test_notebook_has_the_eight_sections_in_order():
-    """El cuaderno tiene las ocho secciones Markdown, en el orden del diseño."""
+def test_notebook_has_the_ten_sections_in_order():
+    """El cuaderno tiene las diez secciones Markdown, en el orden del diseño."""
     headings = [
         line.strip()
         for cell in read_cells() if cell['cell_type'] == 'markdown'
         for line in ''.join(cell['source']).splitlines() if line.startswith('## ')
     ]
     assert headings == SECTIONS
+
+
+def section_markdown(heading: str) -> list[str]:
+    """Texto de las celdas Markdown de una sección: desde la que abre `heading` hasta la siguiente sección."""
+    cells, inside = [], False
+    for cell in read_cells():
+        text = ''.join(cell['source'])
+        opens = [line.strip() for line in text.splitlines() if line.startswith('## ')]
+        if opens:
+            inside = opens[0] == heading
+        if inside and cell['cell_type'] == 'markdown':
+            cells.append(text)
+    return cells
+
+
+def test_deduced_plays_are_explained_in_the_notebook():
+    """Una nota de Datos dice que las jugadas son deducidas y otra de Pérdidas y recuperaciones habla de jugadas."""
+    assert any('deducid' in text for text in section_markdown('## Datos'))
+    assert any('jugada' in text for text in section_markdown('## Pérdidas y recuperaciones'))
 
 
 def test_notebook_is_stored_without_outputs_or_execution_counts():
@@ -176,8 +195,8 @@ def test_the_clip_cell_draws_a_moment_with_an_event_without_number(fresh_app, mo
 
     monkeypatch.setattr(utils, 'plot_figure', lambda **kwargs: None)    # que no cierre la figura antes de leerla
     monkeypatch.setattr(utils, 'plot_pitch_clip', recording)
-    namespace = {'moment': moment, 'rival_id': 2, 'sel_tsec': 102.0, 'veo_game': veo_game, 'utils': utils,
-                 'info': {'team': 'CD Laredo', 'rival': 'CD Bezana'}, 'pd': pd}
+    namespace = {'moment': moment, 'rival_id': 2, 'sel_play': None, 'sel_tsec': 102.0, 'veo_game': veo_game,
+                 'utils': utils, 'info': {'team': 'CD Laredo', 'rival': 'CD Bezana'}, 'pd': pd}
     exec(only_cell('utils.plot_pitch_clip('), namespace)
 
     assert '9' in labels and '4' in labels
@@ -196,8 +215,8 @@ def test_the_clip_cell_says_so_when_no_event_of_the_moment_can_be_drawn(fresh_ap
     moment['dst'] = 0.0                                   # como un duelo: destino = origen
     calls = []
     monkeypatch.setattr(utils, 'plot_pitch_clip', lambda *args, **kwargs: calls.append(args))
-    namespace = {'moment': moment, 'rival_id': 2, 'sel_tsec': 101.0, 'veo_game': veo_game, 'utils': utils,
-                 'info': {'team': 'CD Laredo', 'rival': 'CD Bezana'}, 'pd': pd}
+    namespace = {'moment': moment, 'rival_id': 2, 'sel_play': None, 'sel_tsec': 101.0, 'veo_game': veo_game,
+                 'utils': utils, 'info': {'team': 'CD Laredo', 'rival': 'CD Bezana'}, 'pd': pd}
     exec(only_cell('utils.plot_pitch_clip('), namespace)
 
     assert calls == []
