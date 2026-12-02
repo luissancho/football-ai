@@ -1,7 +1,7 @@
 # Jugadas a partir de los eventos de Veo — diseño
 
 - **Fecha:** 2026-12-02
-- **Estado:** aprobado por Luis el 2026-12-02. No hay nada construido.
+- **Estado:** aprobado por Luis el 2026-12-02. Construido el 2026-12-02 (plan `docs/superpowers/plans/2026-12-02-veo-plays.md`), sin ejecutar contra ninguna base de datos; pendientes la revisión con el vídeo (6.7) y la puesta en marcha (6.8).
 - **Origen:** Proyecto 3 de `docs/ROADMAP.md`.
 - **Partido de trabajo:** Bezana–Laredo, jornada 12 de `es-2627-5-3` (`es-2627-5-3-12-cdl-a-bez`), con su CSV de Veo y su vídeo en `files/veo/es-2627/CDL/`.
 
@@ -129,12 +129,14 @@ Un evento con `success` vacío no es de posesión. Un duelo, un pase fallado o u
 - una `foul`, solo si lo siguiente que pasa con el balón es un saque. Si el juego sigue sin saque (ley de la ventaja), la falta no corta la jugada.
   - En el ejemplo, 10 faltas no tienen saque apuntado detrás. Algunas van seguidas de 27 a 59 s sin acciones de balón: parece una falta sacada que Veo no marcó, y ahí la jugada la cierra el hueco largo.
   - Una falta sacada rápido sin marcar no se distingue de la ventaja. Se ve en la revisión con el vídeo (6.7).
+  - *Regla fijada al construir:* la falta también corta cuando la siguiente acción de balón comparte su `event_id` con un saque, es decir, cuando Veo apunta el pase o tiro de la falta un instante antes que el propio saque. Es el mismo motivo que el de la jugada de un saque (punto 1 de «Inicio de una jugada»): sin esto, esa falta se tomaría por ventaja.
 
 **Inicio de una jugada.** Empieza una jugada nueva:
 
 1. con cada saque: es una jugada del equipo que saca, aunque el saque se pierda enseguida. Un saque suelto, sin pase ni tiro que lo ejecute, también empieza su jugada.
    - La jugada empieza en la primera acción del `event_id` del saque. Si el saque es suelto, empieza en el pase o tiro que `veo._restarts` le asocia, si llega antes.
    - El motivo: en 46 de los 108 saques que tienen pase o tiro, Veo apunta ese pase o tiro un instante antes que el saque, dentro del mismo `event_id`. Tras un `out_of_play`, lo más frecuente es `pass` y después `throw_in`. Si la jugada empezara en la acción del saque, cada uno de esos casos daría una jugada fantasma de un evento antes de la del saque.
+   - *Límite visto al construir:* `veo._restarts` solo asocia a un saque suelto un pase o tiro posterior, así que un pase apuntado antes de un saque suelto, en otro `event_id`, no se recoge. En el partido de trabajo eso puede dejar una jugada corta antes del saque (la jugada 22, de 0,57 s). Se mira en la revisión con el vídeo (6.7).
 2. con un evento de posesión de un equipo distinto al de la jugada en curso;
 3. con un evento de posesión cuando no hay jugada en curso, porque una parada cortó la anterior y no hubo saque, o porque la anterior terminó por un hueco largo (siguiente punto).
 
@@ -215,6 +217,7 @@ Funciones puras con tests, que el cuaderno llama. El reparto y los nombres queda
   - una **recuperación** es cada jugada que empieza en juego justo después de una del rival, sin parada entre las dos (la condición 1 del contraataque, 6.3); su evento es el primero de la jugada.
   - Por construcción, cada pérdida de un equipo es una recuperación del otro.
   - El motivo: con el `outcome`, un pase interceptado lleva `interception` y no `loss` (38 en el ejemplo, 19 en campo propio), y un balón suelto ganado lleva `posession` y no `recovery` (63). Así, la misma intercepción contaba como recuperación de un equipo y no como pérdida del otro.
+  - *Regla fijada al construir:* una jugada de un equipo que termina con `end` = `rival` y no tiene ningún evento de ese equipo (un saque suelto que el rival gana enseguida; 3 en el partido de trabajo) también cuenta como pérdida. Su fila se construye con los datos de la jugada y no tiene posición ni dorsal, para que cada pérdida siga siendo una recuperación del otro equipo. En la rejilla de contexto solo sale con el filtro de campo propio quitado.
   - `veo_game.losses` y `veo_game.recoveries` pasan a esta definición. Reciben también las jugadas, y sus tests cambian. Los puntos de la sección del cuaderno y las rejillas de contexto usan las mismas funciones, así que las cifras coinciden. Una nota del cuaderno explica la definición y que es deducida.
 - **Contexto de una pérdida.** Para cada pérdida, su jugada y la siguiente de la misma parte, con el evento de la pérdida señalado y el `play_outcome` de la siguiente. Filtrable por campo propio (`cx` < 52,5 del evento, en el marco de su equipo).
   - El cuaderno de Instat filtraba por `dx`, el destino del pase perdido. Aquí se usa el origen (`cx`), que existe en todos los eventos de pérdida; con `dx`, una pérdida que no es un pase no tendría sitio.
@@ -230,6 +233,7 @@ Las secciones nuevas y las que cambian, en el orden actual. Las celdas solo elig
 - **Datos.** Tras la carga, un resumen de las jugadas: cuántas por equipo y por `play_type`, y cuántas quedan de un solo evento. Una nota en markdown explica que las jugadas y su tipo son deducidos (regla de 6.2 y 6.3, con los umbrales).
 - **Posesión** (nueva, después de Pases): el porcentaje de cada equipo, total y por parte, y la franja por tramos de 2 minutos con los tiros, por parte, como en Instat.
 - **Pérdidas y recuperaciones:** los puntos que ya hay pasan a la definición por jugadas de 6.5, con una nota que lo explica, y se añaden las rejillas de contexto de 4.2. Pérdidas en campo propio: su jugada y la siguiente. Recuperaciones en campo rival: la anterior y la suya. En las dos, el evento resaltado y el título de Instat.
+  - *Fijado al construir:* `utils.plot_pitch_clip` no dibuja los eventos con `dst` = 0, y una entrada, un `pickup` o una intercepción sin desplazamiento suelen ser justo el evento resaltado. El cuaderno le quita el `dst` a ese evento antes de dibujar, para que salga como un punto sin flecha y con su borde negro; `utils.py` no se cambia porque lo comparten los cuadernos de Instat. Los títulos de las rejillas usan las etiquetas de `veo_models`.
 - **Tiros:** se añaden los ataques con tiro: cuántos, por jugador, el mapa de calor de los eventos previos al tiro y la rejilla de jugadas.
 - **Clips:** se puede elegir el momento por `play_id`, además de por `tsec`. Con `play_id`, la tabla de eventos de la jugada, su dibujo y el vídeo de la jugada entera con margen.
 - **Revisión de jugadas** (nueva, al final): la lista de 6.7 y, si está el vídeo, un clip por jugada de la lista.
