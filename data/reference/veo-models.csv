@@ -54,3 +54,9 @@ Outcomes,9,,posession,,sum,pos,1,Possession,Posesión
 Outcomes,10,,saved,,sum,pos,1,Saved,Parado
 Outcomes,11,,wide,,sum,neg,1,Off target,Fuera
 Outcomes,12,,penalty,,sum,neg,1,Penalty conceded,Penalti cometido
+PlayTypes,1,,positional,,sum,pos,1,Positional attack (deduced),Ataque posicional (deducido)
+PlayTypes,2,,counter,,sum,pos,1,Counterattack (deduced),Contraataque (deducido)
+PlayTypes,3,,corner,,sum,pos,1,Corner,Córner
+PlayTypes,4,,free_kick,,sum,pos,1,Free kick,Falta
+PlayTypes,5,,throwin,,sum,pos,1,Throw-in,Saque de banda
+PlayTypes,6,,penalty,,sum,pos,1,Penalty,Penalti
