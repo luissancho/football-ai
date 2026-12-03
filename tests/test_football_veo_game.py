@@ -262,13 +262,15 @@ def test_pass_network_counts_pairs_and_filters_by_min_count():
 
 
 def test_shots_pick_the_shots_of_the_team():
-    """Los tiros de un equipo son sus eventos de tipo tiro, sea cual sea su desenlace."""
+    """Los tiros de un equipo son sus eventos de tipo tiro con desenlace (gol, parada o fuera); uno sin desenlace no es un tiro."""
     events = make_frame([
         {'event_type': 'pass', 'outcome': 'loss', 'team_id': 1},
         {'event_type': 'shot', 'outcome': 'goal', 'team_id': 1},
         {'event_type': 'shot', 'outcome': 'wide', 'team_id': 2},
+        {'event_type': 'shot', 'outcome': None, 'team_id': 1},
+        {'event_type': 'shot', 'outcome': 'saved', 'team_id': 1},
     ])
-    assert veo_game.shots(events, 1).index.tolist() == [1]
+    assert veo_game.shots(events, 1).index.tolist() == [1, 4]
     assert veo_game.shots(events, 2).index.tolist() == [2]
 
 
@@ -439,7 +441,7 @@ def test_context_and_attack_titles_use_the_labels_when_given():
         pass_by(1, num=8, tsec=10), {'team_id': 1, 'num': 9, 'event_type': 'shot', 'outcome': 'wide', 'tsec': 12},
         {'team_id': 1, 'num': 10, 'event_type': 'shot', 'tsec': 14},
     )
-    assert list(veo_game.shot_attacks(events, plays, 1, labels=LABELS)) == ["0' | #9 | Fuera", "0' | #10 | -"]
+    assert list(veo_game.shot_attacks(events, plays, 1, labels=LABELS)) == ["0' | #9 | Fuera"]
 
 
 def test_context_titles_keep_the_internal_names_without_a_label():
@@ -511,7 +513,7 @@ def test_possession_shares_the_time_of_the_plays_only():
 
 
 def test_the_possession_strip_clips_plays_to_each_window_and_marks_shots():
-    """La franja recorta cada jugada a su tramo, y un gol del dorsal 9 del rival da -9 en `goal` y '9' en el texto."""
+    """La franja recorta cada jugada a su tramo, un gol del dorsal 9 del rival da -9 en `goal` y '9' en el texto, y un tiro sin desenlace no sale."""
     plays = hand_plays(
         {'team_id': 1, 'second_start': 90, 'second_end': 150},
         {'team_id': 2, 'second_start': 150, 'second_end': 170},
@@ -524,13 +526,13 @@ def test_the_possession_strip_clips_plays_to_each_window_and_marks_shots():
     values, annot = veo_game.possession_strip(plays, events, split=0, team_id=1, rival_id=2)
 
     assert values.index.tolist() == [0, 1, 2, 3]
-    assert values.columns.tolist() == [1, 2, 'goal', 'saved', 'wide', '-']
+    assert values.columns.tolist() == [1, 2, 'goal', 'saved', 'wide']
     team_col, rival_col = 1, 2
     # Window 0-1 (seconds 0-120): team 1 has 30 s; window 2-3 (120-240): team 1 30 s, team 2 20 s.
     assert values[team_col].tolist() == pytest.approx([1.0, 1.0, 0.6, 0.6])
     assert values[rival_col].tolist() == [0.0, 0.0, 0.0, 0.0]
-    assert values.loc[3, 'goal'] == -9 and values.loc[3, '-'] == 7
-    assert annot.loc[3, 'goal'] == '9' and annot.loc[3, '-'] == '7' and annot.loc[0, 'goal'] == ''
+    assert values.loc[3, 'goal'] == -9 and (values.loc[3, ['saved', 'wide']] == 0).all()
+    assert annot.loc[3, 'goal'] == '9' and annot.loc[0, 'goal'] == '' and not annot.isin(['7']).any().any()
     assert annot[team_col].eq('').all()
 
 

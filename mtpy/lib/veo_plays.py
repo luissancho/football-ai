@@ -2,20 +2,22 @@
 
 Veo gives actions and events but no plays. ``build_plays`` cuts each half into plays: a play changes when the other
 team gets the ball or the game stops (section 6.2 of ``docs/superpowers/specs/2026-12-02-veo-plays-design.md``), and
-gives each play its deciding event, its type of attack and its counts (sections 6.3 and 6.4). Like ``veo.py``, this
-module has no database or ``App`` access.
+gives each play its deciding event, its type of attack and its counts (sections 6.3 and 6.4), with the three rules
+added after the review with the video (section 6.10). Like ``veo.py``, this module has no database or ``App`` access.
 """
 import math
 
 import pandas as pd
 
-from mtpy.lib.veo import BALL_ACTIONS, RESTARTS, _prepare_rows, _restarts, _within
+from mtpy.lib.veo import BALL_ACTIONS, PITCH_DIM, RESTARTS, _prepare_rows, _restarts, _within
 
 MAX_GAP_S = 20
 HALF_LINE = 52.5
 FINAL_THIRD = 70
 COUNTER_SECONDS = 12
 COUNTER_PASSES = 4
+THROW_IN_LEAD_S = 1.0
+SHOT_OUTCOMES = ['goal', 'saved', 'wide']
 
 PLAY_COLUMNS = ['play_id', 'team_id', 'team', 'split', 'minute', 'second_start', 'second_end', 'tsec_start',
                 'tsec_end', 'event_start', 'event_end', 'event_id', 'event_type', 'event', 'outcome', 'play_type',
@@ -39,11 +41,31 @@ class VeoPlaysError(ValueError):
     """Actions or events that cannot be cut into plays; the message is the reason, in Spanish."""
 
 
+def is_shot(events: pd.DataFrame) -> pd.Series:
+    """Tell which events are shots: ``event_type`` ``shot`` with an outcome in ``SHOT_OUTCOMES``.
+
+    A ``shot`` that ends in neither a goal, a save nor a ball out for a goal kick has no outcome in ``veo.py``. In
+    the reviewed game both such were attempts that did not reach the ball (section 6.10 of the design), so they do
+    not count as shots. A shot blocked into play or out for a corner has no outcome either and does not count.
+
+    Parameters
+    ----------
+    events : pd.DataFrame
+        Events with ``event_type`` and ``outcome``.
+
+    Returns
+    -------
+    pd.Series
+        Boolean, with the index of ``events``.
+    """
+    return (events['event_type'].isin(['shot']) & events['outcome'].isin(SHOT_OUTCOMES)).astype(bool)
+
+
 def is_possession(events: pd.DataFrame) -> pd.Series:
     """Tell which events show that their team has got the ball.
 
-    An event is of possession if it is a shot (whatever its ``success``); a pass, an interception or a pickup with
-    ``success`` 1; a dribble (``event`` ``dribble``) with ``success`` 1; or any event with ``outcome``
+    An event is of possession if it is a shot (``is_shot``, whatever its ``success``); a pass, an interception or a
+    pickup with ``success`` 1; a dribble (``event`` ``dribble``) with ``success`` 1; or any event with ``outcome``
     ``recovery`` (a won tackle among them). An empty ``success`` never counts as 1.
 
     Parameters
@@ -58,7 +80,7 @@ def is_possession(events: pd.DataFrame) -> pd.Series:
     """
     success = pd.to_numeric(events['success'], errors='coerce').astype('float64') == 1
     kind = events['event_type']
-    possession = (kind.isin(['shot'])
+    possession = (is_shot(events)
                   | (kind.isin(POSSESSION_ON_SUCCESS) & success)
                   | (events['event'].isin(['dribble']) & success)
                   | events['outcome'].isin(['recovery']))
@@ -89,11 +111,45 @@ def _check_columns(actions: pd.DataFrame, events: pd.DataFrame) -> None:
         raise VeoPlaysError(f"Faltan columnas para las jugadas ({'; '.join(missing)})")
 
 
-def _anchors(rows: pd.DataFrame) -> dict[int, list[tuple[str, float, int]]]:
-    """Find the action at which each restart opens its play.
+def _late_throw_ins(rows: pd.DataFrame) -> dict[int, tuple]:
+    """Find the throw-ins that Veo notes after the pass that takes them (rule 1 of section 6.10 of the design).
+
+    A ``throw_in`` with no ``pass`` or ``shot`` of its team in its ``event_id`` is taken by the pass before it when
+    the action of ``BALL_ACTIONS`` just before it in its ``split`` is a ``pass`` from beyond a touchline (``cy`` below
+    0 or above the width of the pitch) at most ``THROW_IN_LEAD_S`` earlier. The team of the throw-in is then the
+    pass's, whatever team Veo gives the throw-in.
+
+    Parameters
+    ----------
+    rows : pd.DataFrame
+        Actions of the game as ``veo._prepare_rows`` returns them.
+
+    Returns
+    -------
+    dict[int, tuple]
+        The pass (a named tuple from ``itertuples``) of each such throw-in, by the throw-in's ``action_id``.
+    """
+    kicks = rows[rows['action'].isin(['pass', 'shot'])]
+    ball = rows[rows['action'].isin(BALL_ACTIONS)]
+    late = {}
+    for restart in rows[rows['action'] == 'throw_in'].itertuples(index=False):
+        mates = kicks[(kicks['event_id'] == restart.event_id) & (kicks['team_id'] == restart.team_id)]
+        before = ball[(ball['split'] == restart.split) & (ball['action_id'] < restart.action_id)]
+        if not mates.empty or before.empty:
+            continue
+        kick = next(before.iloc[[-1]].itertuples(index=False))
+        beyond = pd.notna(kick.cy) and (kick.cy < 0 or kick.cy > PITCH_DIM[1])
+        if kick.action == 'pass' and beyond and _within(restart.tsec - kick.tsec, THROW_IN_LEAD_S):
+            late[int(restart.action_id)] = kick
+    return late
+
+
+def _anchors(rows: pd.DataFrame, late: dict[int, tuple]) -> dict[int, list[tuple[str, float, int]]]:
+    """Find the action at which each restart opens its play, and its team.
 
     A restart with a ``pass`` or ``shot`` of its team in its ``event_id`` opens its play at the first action of that
-    ``event_id``, because Veo often notes the kick a moment before the restart. A lone restart opens it at its own
+    ``event_id``, because Veo often notes the kick a moment before the restart. A throw-in of ``late`` opens it at
+    the first action of the ``event_id`` of its pass, for the pass's team. Any other lone restart opens it at its own
     action: the kick that ``veo._restarts`` links to a lone restart always comes after it, so the smaller of the two
     ``action_id`` is always the restart's.
 
@@ -101,6 +157,8 @@ def _anchors(rows: pd.DataFrame) -> dict[int, list[tuple[str, float, int]]]:
     ----------
     rows : pd.DataFrame
         Actions of the game as ``veo._prepare_rows`` returns them.
+    late : dict[int, tuple]
+        Throw-ins noted after their pass, as ``_late_throw_ins`` returns them.
 
     Returns
     -------
@@ -113,24 +171,30 @@ def _anchors(rows: pd.DataFrame) -> dict[int, list[tuple[str, float, int]]]:
     anchors = {}
     for restart in rows[rows['action'].isin(RESTARTS)].itertuples(index=False):
         mates = kicks[(kicks['event_id'] == restart.event_id) & (kicks['team_id'] == restart.team_id)]
-        anchor = restart.action_id
-        if not mates.empty:
+        anchor, team_id = restart.action_id, restart.team_id
+        kick = late.get(int(restart.action_id))
+        if kick is not None:
+            anchor, team_id = first.get((kick.split, kick.event_id), kick.action_id), kick.team_id
+        elif not mates.empty:
             anchor = first.get((restart.split, restart.event_id), restart.action_id)
-        anchors.setdefault(int(anchor), []).append((restart.action, restart.team_id, int(restart.action_id)))
+        anchors.setdefault(int(anchor), []).append((restart.action, team_id, int(restart.action_id)))
     return anchors
 
 
-def _cutting_stoppages(rows: pd.DataFrame) -> set[int]:
+def _cutting_stoppages(rows: pd.DataFrame, late: dict[int, tuple]) -> set[int]:
     """Find the ``out_of_play``, ``goal`` and ``foul`` actions that end the play in course.
 
     ``out_of_play`` and ``goal`` always do. A ``foul`` does only if the next action of its ``split`` in
-    ``BALL_ACTIONS`` or ``RESTARTS`` is a restart or shares its ``event_id`` with one (the kick noted a moment
-    before its restart); otherwise the game went on (advantage). Restarts cut at their anchor (``_anchors``).
+    ``BALL_ACTIONS`` or ``RESTARTS`` is a restart, shares its ``event_id`` with one (the kick noted a moment
+    before its restart) or is the pass of a throw-in noted after it (``late``); otherwise the game went on
+    (advantage). Restarts cut at their anchor (``_anchors``).
 
     Parameters
     ----------
     rows : pd.DataFrame
         Actions of the game as ``veo._prepare_rows`` returns them.
+    late : dict[int, tuple]
+        Throw-ins noted after their pass, as ``_late_throw_ins`` returns them.
 
     Returns
     -------
@@ -141,17 +205,19 @@ def _cutting_stoppages(rows: pd.DataFrame) -> set[int]:
     ball = rows[rows['action'].isin(BALL_ACTIONS + RESTARTS)]
     restart_events = set(rows.loc[rows['action'].isin(RESTARTS), ['split', 'event_id']].itertuples(index=False,
                                                                                                     name=None))
+    late_kicks = {int(kick.action_id) for kick in late.values()}
     for foul in rows[rows['action'] == 'foul'].itertuples(index=False):
         later = ball[(ball['split'] == foul.split) & (ball['action_id'] > foul.action_id)]
         if later.empty:
             continue
         following = later.iloc[0]
-        if following['action'] in RESTARTS or (following['split'], following['event_id']) in restart_events:
+        if (following['action'] in RESTARTS or (following['split'], following['event_id']) in restart_events
+                or int(following['action_id']) in late_kicks):
             cutting.add(int(foul.action_id))
     return cutting
 
 
-def _walk(rows: pd.DataFrame, events: pd.DataFrame) -> tuple[list[dict], list]:
+def _walk(rows: pd.DataFrame, events: pd.DataFrame, late: dict[int, tuple]) -> tuple[list[dict], list]:
     """Cut the game into plays, walking each ``split`` by ``action_id`` (section 6.2 of the design).
 
     At each action, in this order: a gap of more than ``MAX_GAP_S`` since the previous action closes the play at its
@@ -170,6 +236,8 @@ def _walk(rows: pd.DataFrame, events: pd.DataFrame) -> tuple[list[dict], list]:
         Actions of the game as ``veo._prepare_rows`` returns them.
     events : pd.DataFrame
         Events of the game with a ``0..n-1`` index; ``action_id``, ``event_id`` and ``team_id`` as floats.
+    late : dict[int, tuple]
+        Throw-ins noted after their pass, as ``_late_throw_ins`` returns them.
 
     Returns
     -------
@@ -178,8 +246,8 @@ def _walk(rows: pd.DataFrame, events: pd.DataFrame) -> tuple[list[dict], list]:
         ``tsec_end``, ``restart``, ``restart_action_id`` and ``end``), and the ``play_id`` of each event by position
         (``None`` outside every play).
     """
-    anchors = _anchors(rows)
-    cutting = _cutting_stoppages(rows)
+    anchors = _anchors(rows, late)
+    cutting = _cutting_stoppages(rows, late)
     possession = is_possession(events).tolist()
     by_action = {}
     for position, action_id in enumerate(events['action_id']):
@@ -319,10 +387,11 @@ def _walk(rows: pd.DataFrame, events: pd.DataFrame) -> tuple[list[dict], list]:
     return plays, assigned
 
 
-def _restart_places(rows: pd.DataFrame) -> dict[int, float]:
+def _restart_places(rows: pd.DataFrame, late: dict[int, tuple]) -> dict[int, float]:
     """Find where each restart is taken, in the frame of its team.
 
-    The place is the restart's own ``cx``. Without it, the ``cx`` of the kick that executes it: the ``pass`` or
+    A throw-in noted after its pass (``late``) is taken where that pass starts. Any other restart is taken at its
+    own ``cx``; without it, at the ``cx`` of the kick that executes it: the ``pass`` or
     ``shot`` of its team in its ``event_id`` (the closest in time), or, for a lone restart, the first later kick of
     its team in its ``split`` when ``veo._restarts`` links that kick to a restart of the same kind.
 
@@ -330,6 +399,8 @@ def _restart_places(rows: pd.DataFrame) -> dict[int, float]:
     ----------
     rows : pd.DataFrame
         Actions of the game as ``veo._prepare_rows`` returns them.
+    late : dict[int, tuple]
+        Throw-ins noted after their pass, as ``_late_throw_ins`` returns them.
 
     Returns
     -------
@@ -341,7 +412,9 @@ def _restart_places(rows: pd.DataFrame) -> dict[int, float]:
     places = {}
     for restart in rows[rows['action'].isin(RESTARTS)].itertuples(index=False):
         place = restart.cx
-        if pd.isna(place):
+        if int(restart.action_id) in late:
+            place = late[int(restart.action_id)].cx
+        elif pd.isna(place):
             mates = kicks[kicks['team_id'] == restart.team_id]
             together = mates[mates['event_id'] == restart.event_id]
             if together.empty:
@@ -381,8 +454,8 @@ def _set_piece_type(restart: str, place: float) -> str:
     return 'positional'
 
 
-def _final_third(own: pd.DataFrame) -> tuple[float | None, int]:
-    """Find when a team reaches the final third in its play, and how many passes it gives until then.
+def _final_third(own: pd.DataFrame) -> tuple[float | None, int, bool]:
+    """Find when a team reaches the final third in its play, how many passes it gives until then and how it starts.
 
     It reaches it at the first of its events with ``cx`` of at least ``FINAL_THIRD`` (at its ``tsec``) or that is a
     completed pass with ``dx`` of at least ``FINAL_THIRD`` (at its ``tsec_end``, or its ``tsec`` if it has none).
@@ -394,20 +467,24 @@ def _final_third(own: pd.DataFrame) -> tuple[float | None, int]:
 
     Returns
     -------
-    tuple[float | None, int]
-        The video second at which it arrives (``None`` if it never does) and the passes until then, that event
-        included (all of its passes if it never arrives).
+    tuple[float | None, int, bool]
+        The video second at which it arrives (``None`` if it never does); the passes until then, that event
+        included (all of its passes if it never arrives); and whether the first of those passes goes forward
+        (``dx`` above ``cx``; a pass without ``dx`` or ``cx`` does not), ``True`` when there is none.
     """
     passes = 0
+    forward = True
     completed = pd.to_numeric(own['success'], errors='coerce').astype('float64') == 1
     for event, done in zip(own.itertuples(index=False), completed):
         is_pass = event.event_type == 'pass'
+        if is_pass and passes == 0:
+            forward = bool(pd.notna(event.cx) and pd.notna(event.dx) and event.dx > event.cx)
         passes += int(is_pass)
         if pd.notna(event.cx) and event.cx >= FINAL_THIRD:
-            return event.tsec, passes
+            return event.tsec, passes, forward
         if is_pass and done and pd.notna(event.dx) and event.dx >= FINAL_THIRD:
-            return (event.tsec_end if pd.notna(event.tsec_end) else event.tsec), passes
-    return None, passes
+            return (event.tsec_end if pd.notna(event.tsec_end) else event.tsec), passes, forward
+    return None, passes, forward
 
 
 def _deciding_event(group: pd.DataFrame, own: pd.DataFrame) -> pd.Series | None:
@@ -423,9 +500,11 @@ def _deciding_event(group: pd.DataFrame, own: pd.DataFrame) -> pd.Series | None:
     Returns
     -------
     pd.Series | None
-        Its last shot; if none, its last foul; if none, the last event of its team; ``None`` if there is none.
+        Its last shot (``is_shot``); if none, its last foul; if none, the last event of its team that is not a shot
+        without outcome (section 6.10), or the last of those if it has nothing else; ``None`` if there is none.
     """
-    for candidates in [group[group['event_type'] == 'shot'], group[group['event_type'] == 'foul'], own]:
+    attempts = (own['event_type'] == 'shot') & ~is_shot(own)
+    for candidates in [group[is_shot(group)], group[group['event_type'] == 'foul'], own[~attempts], own]:
         if not candidates.empty:
             return candidates.iloc[-1]
     return None
@@ -434,12 +513,13 @@ def _deciding_event(group: pd.DataFrame, own: pd.DataFrame) -> pd.Series | None:
 def _describe_plays(plays: list[dict], events: pd.DataFrame, assigned: list, places: dict[int, float]) -> None:
     """Add to each play its deciding event, its type of attack, its counts, ``start_cx`` and ``third_seconds``.
 
-    The deciding event is ``_deciding_event``'s. ``events``, ``passes`` and ``shots`` count the events of the team
-    of the play; ``start_cx`` is the ``cx`` of the first of them and ``third_seconds`` the seconds from the start of
-    the play until it reaches the final third (``_final_third``). A play opened by a restart takes its type from
-    ``_set_piece_type``. One that starts in play is a ``counter`` when the previous play of its ``split`` ended with
-    ``rival``, ``start_cx`` is below ``HALF_LINE`` and it reaches the final third in ``COUNTER_SECONDS`` or less with
-    ``COUNTER_PASSES`` passes or fewer; otherwise it is ``positional`` (section 6.3 of the design).
+    The deciding event is ``_deciding_event``'s. ``events``, ``passes`` and ``shots`` (``is_shot``) count the events
+    of the team of the play; ``start_cx`` is the ``cx`` of the first of them and ``third_seconds`` the seconds from
+    the start of the play until it reaches the final third (``_final_third``). A play opened by a restart takes its
+    type from ``_set_piece_type``. One that starts in play is a ``counter`` when the previous play of its ``split``
+    ended with ``rival``, ``start_cx`` is below ``HALF_LINE``, it reaches the final third in ``COUNTER_SECONDS`` or
+    less with ``COUNTER_PASSES`` passes or fewer and its first pass until then, if any, goes forward; otherwise it is
+    ``positional`` (sections 6.3 and 6.10 of the design).
 
     Parameters
     ----------
@@ -465,14 +545,14 @@ def _describe_plays(plays: list[dict], events: pd.DataFrame, assigned: list, pla
         group = groups.get(play['play_id'], empty)
         own = group[group['team_id'] == play['team_id']]
         deciding = _deciding_event(group, own)
-        arrival, passes_until = _final_third(own)
+        arrival, passes_until, forward = _final_third(own)
         start_cx = own['cx'].iloc[0] if not own.empty else math.nan
         third_seconds = arrival - play['tsec_start'] if arrival is not None else math.nan
         if play['restart'] is not None:
             play_type = _set_piece_type(play['restart'], places.get(play['restart_action_id'], math.nan))
         elif (previous is not None and previous['split'] == play['split'] and previous['end'] == 'rival'
               and pd.notna(start_cx) and start_cx < HALF_LINE and arrival is not None
-              and _within(third_seconds, COUNTER_SECONDS) and passes_until <= COUNTER_PASSES):
+              and _within(third_seconds, COUNTER_SECONDS) and passes_until <= COUNTER_PASSES and forward):
             play_type = 'counter'
         else:
             play_type = 'positional'
@@ -482,7 +562,7 @@ def _describe_plays(plays: list[dict], events: pd.DataFrame, assigned: list, pla
             'event': deciding['event'] if deciding is not None else None,
             'outcome': deciding['outcome'] if deciding is not None else None,
             'play_type': play_type, 'events': len(own), 'passes': int((own['event_type'] == 'pass').sum()),
-            'shots': int((own['event_type'] == 'shot').sum()), 'start_cx': start_cx, 'third_seconds': third_seconds,
+            'shots': int(is_shot(own).sum()), 'start_cx': start_cx, 'third_seconds': third_seconds,
         })
         previous = play
 
@@ -541,11 +621,12 @@ def _typed_plays(plays: pd.DataFrame) -> pd.DataFrame:
 def build_plays(actions: pd.DataFrame, events: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Cut one game into plays and give each event its play.
 
-    The plays come from ``_walk`` (section 6.2 of the design). ``duration`` is ``tsec_end - tsec_start``,
-    ``minute`` is ``second_start // 60`` and ``second_end`` is ``second_start`` plus the rounded ``duration``.
-    ``event_start`` and ``event_end`` are the first and last ``event_id`` of the events of the play, of either team.
-    The deciding event, ``play_type``, the counts, ``start_cx`` and ``third_seconds`` come from ``_describe_plays``
-    (sections 6.3 and 6.4); each event of a play gets its ``play_type`` and, as ``play_outcome``, its ``outcome``.
+    The plays come from ``_walk`` (section 6.2 of the design, with the throw-ins of ``_late_throw_ins``).
+    ``duration`` is ``tsec_end - tsec_start``, ``minute`` is ``second_start // 60`` and ``second_end`` is
+    ``second_start`` plus the rounded ``duration``. ``event_start`` and ``event_end`` are the first and last
+    ``event_id`` of the events of the play, of either team. The deciding event, ``play_type``, the counts,
+    ``start_cx`` and ``third_seconds`` come from ``_describe_plays`` (sections 6.3 and 6.4); each event of a play
+    gets its ``play_type`` and, as ``play_outcome``, its ``outcome``.
 
     Parameters
     ----------
@@ -582,8 +663,9 @@ def build_plays(actions: pd.DataFrame, events: pd.DataFrame) -> tuple[pd.DataFra
     numeric = events.reset_index(drop=True)
     for column in EVENT_NUMERIC_COLUMNS:
         numeric[column] = pd.to_numeric(numeric[column], errors='coerce').astype('float64')
-    plays, assigned = _walk(rows, numeric)
-    _describe_plays(plays, numeric, assigned, _restart_places(rows))
+    late = _late_throw_ins(rows)
+    plays, assigned = _walk(rows, numeric, late)
+    _describe_plays(plays, numeric, assigned, _restart_places(rows, late))
 
     play_ids = pd.Series(assigned, index=played.index, dtype='float64')
     played['play_id'] = play_ids.astype('Int64')

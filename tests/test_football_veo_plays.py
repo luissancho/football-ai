@@ -127,6 +127,52 @@ def test_a_pass_noted_before_its_restart_does_not_make_a_play_of_its_own():
     assert events['play_id'].tolist() == [1, 2]
 
 
+@pytest.mark.parametrize('marker_team', [2, 1])
+def test_a_throw_in_noted_after_its_pass_from_beyond_the_touchline_starts_at_that_pass(marker_team):
+    """Un saque de banda suelto apuntado hasta 1 s después de un pase desde fuera de la línea empieza en ese pase, y es del equipo del pase aunque Veo ponga otro."""
+    plays, events = plays_of(
+        {'event_type': 'pass', 'success': 1, 'tsec': 10},
+        {'action': 'out_of_play', 'tsec': 20},
+        {'team_id': 2, 'tsec': 30, 'cx': 80, 'cy': -1.5, 'event_type': 'pass', 'success': 1},
+        {'action': 'throw_in', 'team_id': marker_team, 'tsec': 30.6},
+        {'team_id': 2, 'tsec': 32, 'event_type': 'pass', 'success': 1},
+    )
+    assert plays['team_id'].tolist() == [1, 2]
+    assert plays.loc[1, 'restart'] == 'throw_in' and plays.loc[1, 'tsec_start'] == 30
+    assert plays.loc[1, 'play_type'] == 'throwin' and plays.loc[1, 'end'] == 'period_end'
+    assert events['play_id'].tolist() == [1, 2, 2]
+
+
+@pytest.mark.parametrize('change', [
+    {'cy': 1.5},
+    {'tsec': 29.5},
+    {'between': True},
+])
+def test_a_throw_in_keeps_its_own_start_unless_its_pass_comes_from_beyond_the_line_just_before(change):
+    """Un pase dentro del campo, uno de más de 1 s antes o uno con otra acción de balón en medio no es el del saque: el saque abre su jugada en su marca."""
+    kick = {'team_id': 2, 'tsec': change.get('tsec', 30), 'cx': 80, 'cy': change.get('cy', -1.5),
+            'event_type': 'pass', 'success': 1}
+    rows = [{'event_type': 'pass', 'success': 1, 'tsec': 10}, {'action': 'out_of_play', 'tsec': 20}, kick]
+    if change.get('between'):
+        rows.append({'action': 'possession', 'team_id': 2, 'tsec': 30.3, 'event_type': 'pickup', 'success': 1})
+    rows.append({'action': 'throw_in', 'team_id': 2, 'tsec': 30.6})
+    plays, _ = plays_of(*rows)
+    assert plays['tsec_start'].tolist() == [10, kick['tsec'], 30.6]
+    assert plays['restart'].tolist()[1:] == [None, 'throw_in']
+
+
+def test_a_foul_followed_by_the_pass_of_a_throw_in_noted_late_cuts_the_play():
+    """Una falta seguida del pase de un saque de banda apuntado tarde corta la jugada, como si la siguiera el saque."""
+    plays, _ = plays_of(
+        {'event_type': 'pass', 'success': 1, 'tsec': 10},
+        {'action': 'foul', 'tsec': 20, 'event_type': 'foul', 'success': 0, 'outcome': 'foul'},
+        {'team_id': 2, 'tsec': 30, 'cx': 40, 'cy': 68.9, 'event_type': 'pass', 'success': 1},
+        {'action': 'throw_in', 'team_id': 2, 'tsec': 30.5},
+    )
+    assert plays['end'].tolist() == ['foul', 'period_end']
+    assert plays['tsec_end'].tolist()[0] == 20 and plays.loc[1, 'tsec_start'] == 30
+
+
 @pytest.mark.parametrize('kick_first', [False, True])
 def test_a_foul_cuts_the_play_only_when_a_restart_follows(kick_first):
     """Una falta corta la jugada si lo siguiente con el balón es un saque, y no si el juego sigue (ventaja)."""
@@ -259,6 +305,20 @@ def test_each_possession_event_opens_the_play_of_its_team(rival_event):
     assert events['play_id'].tolist() == [1, 2]
 
 
+@pytest.mark.parametrize('outcome', [None, ''])
+def test_a_shot_without_outcome_is_no_shot(outcome):
+    """Un tiro sin desenlace (ni gol, ni parada, ni fuera) no es de posesión, no decide la jugada y no cuenta en shots."""
+    plays, events = plays_of(
+        {'event_type': 'pass', 'success': 1, 'tsec': 10},
+        {'action': 'shot', 'team_id': 2, 'tsec': 12, 'event_type': 'shot', 'outcome': outcome},
+        {'event_type': 'pass', 'success': 1, 'outcome': 'posession', 'tsec': 14},
+        {'action': 'shot', 'tsec': 16, 'event_type': 'shot', 'outcome': outcome},
+    )
+    assert plays['team_id'].tolist() == [1] and events['play_id'].tolist() == [1] * 4
+    assert plays.loc[0, ['event_type', 'outcome', 'shots']].tolist() == ['pass', 'posession', 0]
+    assert veo_plays.is_shot(events).tolist() == [False] * 4
+
+
 def test_the_deciding_event_is_the_last_shot_then_the_last_foul_then_the_last_event_of_the_team():
     """El evento que decide es el último tiro; si no hay, la última falta; si no, el último evento del equipo."""
     plays, events = plays_of(
@@ -339,11 +399,12 @@ def test_a_restart_without_coordinates_uses_its_kick_or_stays_positional(rows, e
 
 
 def counter_rows(previous_end: str | None = None, start_cx: float = 40, arrival: float = 32,
-                 passes: int = 4) -> list[dict]:
+                 passes: int = 4, first_dx: float | None = 50) -> list[dict]:
     """Build the rows of a recovery of team 1 after a play of team 2, that reaches the final third with a pass.
 
     The play of team 2 starts at 10 s; team 1 recovers the ball at 20 s at ``start_cx``, gives ``passes - 1``
-    completed passes from 21 s, two seconds apart, and at 30 s one more, completed, to ``dx`` 75, that arrives at
+    completed passes from 21 s, two seconds apart, from ``cx`` 45 (the first to ``first_dx``, the others to ``dx`` 50),
+    and at 30 s one more, from ``cx`` 60, completed, to ``dx`` 75, that arrives at
     ``arrival``; two more completed passes, at 34 and 37 s, come after it, and an ``out_of_play`` at 40 s ends the
     play.
 
@@ -357,6 +418,8 @@ def counter_rows(previous_end: str | None = None, start_cx: float = 40, arrival:
         ``tsec_end`` of the pass into the final third.
     passes : int
         Passes of team 1 until it reaches the final third, that one included.
+    first_dx : float | None
+        ``dx`` of the first of them when there are two or more; ``None`` for a pass without destination.
 
     Returns
     -------
@@ -368,7 +431,8 @@ def counter_rows(previous_end: str | None = None, start_cx: float = 40, arrival:
         rows.append({'action': previous_end, 'team_id': 2, 'tsec': 15})
     rows.append({'action': 'interception', 'tsec': 20, 'cx': start_cx, 'event_type': 'interception',
                  'success': 1, 'outcome': 'recovery'})
-    rows += [{'tsec': 21 + 2 * k, 'cx': 45, 'event_type': 'pass', 'success': 1} for k in range(passes - 1)]
+    rows += [{'tsec': 21 + 2 * k, 'cx': 45, 'dx': first_dx if k == 0 else 50, 'event_type': 'pass', 'success': 1}
+             for k in range(passes - 1)]
     rows.append({'tsec': 30, 'tsec_end': arrival, 'cx': 60, 'dx': 75, 'event_type': 'pass', 'success': 1})
     rows += [{'tsec': tsec, 'cx': 50, 'event_type': 'pass', 'success': 1} for tsec in [34, 37]]
     rows.append({'action': 'out_of_play', 'tsec': 40})
@@ -393,12 +457,28 @@ def test_a_quick_recovery_that_reaches_the_final_third_is_a_counter():
     {'start_cx': 52.5},
     {'arrival': 32.1},
     {'passes': 5},
+    {'first_dx': 44},
+    {'first_dx': 45},
+    {'first_dx': None},
 ])
 def test_each_condition_of_the_counter_is_needed(change):
-    """Si falla una sola condición del contraataque (tras el rival, campo propio, tiempo o pases), es positional."""
+    """Si falla una sola condición del contraataque (tras el rival, campo propio, tiempo, pases o primer pase hacia delante), es positional."""
     plays, _ = plays_of(*counter_rows(**change))
     play = plays[plays['team_id'] == 1].iloc[0]
     assert play['play_type'] == 'positional'
+
+
+def test_a_counter_without_passes_until_the_final_third_needs_no_forward_pass():
+    """Una recuperación que llega al último tercio sin ningún pase es counter: la condición del primer pase no se aplica."""
+    plays, _ = plays_of(
+        {'team_id': 2, 'tsec': 10, 'event_type': 'pass', 'success': 1},
+        {'action': 'interception', 'tsec': 20, 'cx': 40, 'event_type': 'interception', 'success': 1,
+         'outcome': 'recovery'},
+        {'action': 'possession', 'tsec': 25, 'cx': 75, 'event_type': 'pickup', 'success': 1},
+        {'tsec': 27, 'cx': 75, 'dx': 60, 'event_type': 'pass', 'success': 1},
+        {'action': 'out_of_play', 'tsec': 30},
+    )
+    assert plays['play_type'].tolist() == ['positional', 'counter']
 
 
 @pytest.mark.parametrize('second, expected', [

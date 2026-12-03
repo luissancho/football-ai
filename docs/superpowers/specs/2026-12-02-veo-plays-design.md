@@ -1,7 +1,7 @@
 # Jugadas a partir de los eventos de Veo — diseño
 
 - **Fecha:** 2026-12-02
-- **Estado:** aprobado por Luis el 2026-12-02. Construido el 2026-12-02 (plan `docs/superpowers/plans/2026-12-02-veo-plays.md`), sin ejecutar contra ninguna base de datos; pendientes la revisión con el vídeo (6.7) y la puesta en marcha (6.8).
+- **Estado:** aprobado por Luis el 2026-12-02. Construido el 2026-12-02 (plan `docs/superpowers/plans/2026-12-02-veo-plays.md`), sin ejecutar contra ninguna base de datos; revisado con el vídeo el 2026-12-03 y corregido con tres reglas nuevas (6.10); pendiente la puesta en marcha (6.8).
 - **Origen:** Proyecto 3 de `docs/ROADMAP.md`.
 - **Partido de trabajo:** Bezana–Laredo, jornada 12 de `es-2627-5-3` (`es-2627-5-3-12-cdl-a-bez`), con su CSV de Veo y su vídeo en `files/veo/es-2627/CDL/`.
 
@@ -116,7 +116,7 @@ Todo se recorre por `action_id`, que ordena juntas acciones y eventos, dentro de
 
 **Hacerse con el balón.** Un evento de un equipo es de **posesión** si es:
 
-- un tiro, sea cual sea su `success`;
+- un tiro, sea cual sea su `success`, si tiene desenlace (6.10, regla 3: un «tiro» sin desenlace no es un tiro);
 - un pase, una intercepción o un `pickup` con `success` = 1;
 - un regate (`event` = `dribble`) con `success` = 1;
 - cualquier evento con `outcome` = `recovery`. Así entra la entrada ganada (`tackle`), que Instat no contaba como posesión pero que con Veo es como se marca una recuperación. Si no se contara, la recuperación quedaría dentro de la jugada del rival.
@@ -137,6 +137,7 @@ Un evento con `success` vacío no es de posesión. Un duelo, un pase fallado o u
    - La jugada empieza en la primera acción del `event_id` del saque. Si el saque es suelto, empieza en el pase o tiro que `veo._restarts` le asocia, si llega antes.
    - El motivo: en 46 de los 108 saques que tienen pase o tiro, Veo apunta ese pase o tiro un instante antes que el saque, dentro del mismo `event_id`. Tras un `out_of_play`, lo más frecuente es `pass` y después `throw_in`. Si la jugada empezara en la acción del saque, cada uno de esos casos daría una jugada fantasma de un evento antes de la del saque.
    - *Límite visto al construir:* `veo._restarts` solo asocia a un saque suelto un pase o tiro posterior, así que un pase apuntado antes de un saque suelto, en otro `event_id`, no se recoge. En el partido de trabajo eso puede dejar una jugada corta antes del saque (la jugada 22, de 0,57 s). Se mira en la revisión con el vídeo (6.7).
+   - *Corregido tras la revisión (6.10, regla 1):* un saque de banda suelto empieza en el pase que lo saca cuando ese pase sale de fuera de la línea de banda hasta `THROW_IN_LEAD_S` = 1 s antes, y es del equipo de ese pase.
 2. con un evento de posesión de un equipo distinto al de la jugada en curso;
 3. con un evento de posesión cuando no hay jugada en curso, porque una parada cortó la anterior y no hubo saque, o porque la anterior terminó por un hueco largo (siguiente punto).
 
@@ -172,7 +173,8 @@ Se usa el vocabulario de Instat. Se mira en el marco del equipo de la jugada (`c
 1. empieza en juego, no con un saque, y la jugada anterior de esa parte es del rival, sin ninguna parada entre las dos. Es decir, el balón se ganó con el juego en marcha;
 2. su primer evento está en campo propio (`cx` < 52,5);
 3. llega al último tercio en `COUNTER_SECONDS` = 12 s o menos desde su inicio. Llegar al último tercio significa un evento del equipo con `cx` ≥ 70, o un pase completado con `dx` ≥ 70;
-4. hasta ese momento ha dado `COUNTER_PASSES` = 4 pases o menos.
+4. hasta ese momento ha dado `COUNTER_PASSES` = 4 pases o menos;
+5. su primer pase hasta ese momento, si lo hay, va hacia delante (`dx` > `cx`). Añadida tras la revisión con el vídeo (6.10, regla 2).
 
 Limitación: Veo no registra las conducciones. El avance solo se ve por pases y eventos, así que un contraataque de un jugador que conduce sin pasar puede quedar como `positional`.
 
@@ -192,12 +194,12 @@ Recibe las acciones y los eventos de un partido, como los devuelve `load_game` o
 | `second_start`, `second_end` | Segundos de juego del inicio y del final, como `second` de los eventos. |
 | `tsec_start`, `tsec_end` | Segundos del vídeo del inicio y del final (6.2). |
 | `event_start`, `event_end` | `event_id` del primer y del último evento de la jugada. |
-| `event_id`, `event_type`, `event`, `outcome` | El evento que la decide, con la regla de Instat (4.1): su último tiro; si no, su última falta; si no, el último evento de su equipo. |
+| `event_id`, `event_type`, `event`, `outcome` | El evento que la decide, con la regla de Instat (4.1): su último tiro; si no, su última falta; si no, el último evento de su equipo. Un «tiro» sin desenlace no cuenta como tiro (6.10, regla 3). |
 | `play_type` | Tipo de ataque (6.3). |
 | `restart` | El saque que la abre (`throw_in`, `corner_kick`…), vacío si empieza en juego. |
 | `end` | Cómo termina: `rival` (el otro equipo se hace con el balón), el nombre de la parada (`out_of_play`, `foul`, `goal` o el saque), `gap` (hueco largo) o `period_end`. |
 | `duration` | `tsec_end` − `tsec_start`, en segundos. |
-| `events`, `passes`, `shots` | Cuántos eventos del equipo, cuántos pases y cuántos tiros tiene. |
+| `events`, `passes`, `shots` | Cuántos eventos del equipo, cuántos pases y cuántos tiros (con desenlace, 6.10) tiene. |
 | `start_cx` | `cx` de su primer evento, en el marco de su equipo. |
 | `third_seconds` | Segundos desde el inicio hasta llegar al último tercio, vacío si no llega. |
 
@@ -288,6 +290,27 @@ No hace falta nada más: no hay tablas ni columnas nuevas y no se recarga ningú
 | `tests/test_football_veo_plays.py` (nuevo), `tests/veo_samples.py`, `tests/test_football_veo_game.py`, `tests/test_football_veo_notebook.py`, `tests/test_football_veo_sample.py`, `tests/test_football_reference.py` si cambia el recuento de etiquetas | Tests |
 | `CLAUDE.md`, `docs/ROADMAP.md` | Estado del proyecto 3 |
 
+### 6.10 Revisión con el vídeo (2026-12-03)
+
+Luis revisó con el vídeo las 33 jugadas de la lista: los 10 contraataques, 20 al azar y las tres que se apartaron por dudosas (22, 160 y 186). Dio 26 por buenas y 7 por malas. La 160, un saque de puerta de 0 s seguido de más de 20 s sin acciones, está bien. Las 7 malas tienen tres causas, y cada una da una regla nueva, aprobada por Luis ese día.
+
+**Regla 1. El saque de banda apuntado después de su pase** (jugadas 22, 186 y 188). En 3 de los 62 saques de banda del partido, Veo apunta la marca del saque entre 0,3 y 0,6 s después del pase que lo saca, en otro `event_id`, y ese pase sale de fuera de la línea de banda (`cy` < 0 o `cy` > 68). El pase abría una jugada fantasma y la marca, otra.
+
+- En la 22, el pase del Laredo abría una jugada de 0,57 s antes de la del saque (la 23), que es la misma.
+- En la 186, el pase es del Bezana, pero Veo pone la marca al Laredo: salía una jugada del Laredo de 2 s (la 187) sin ningún evento suyo, y el Bezana seguía con el balón en la 188, que salía como contraataque.
+
+La regla: un `throw_in` sin pase ni tiro de su equipo en su `event_id` empieza su jugada en el pase anterior cuando la acción de balón (`BALL_ACTIONS`) inmediatamente anterior de la parte es un pase que sale de fuera de la línea de banda, como mucho `THROW_IN_LEAD_S` = 1 s antes. El saque es del equipo de ese pase, aunque Veo apunte otro, y se saca donde sale el pase. Una falta seguida de ese pase también corta la jugada. Un pase desde fuera de la línea sin marca de saque detrás no cambia nada: hay 44 en el partido, porque Veo sitúa a veces el balón uno o dos metros fuera.
+
+**Regla 2. El contraataque empieza hacia delante** (jugadas 61 y 144, y la 188). Según Luis, eran pases largos al delantero desde un ataque posicional, no contraataques. En los 7 contraataques buenos, el primer pase después de ganar el balón va hacia delante (de +1,8 a +13 m). En la 61 va hacia atrás (−2,1 m) y tarda 7 s en llegar el pase largo; en la 144 el equipo tiene el balón 4,8 s y su primer pase va hacia atrás (−9,3 m); en la 188, −1,8 m. Se añade la condición 5 de 6.3: el primer pase de la jugada hasta llegar al último tercio, si lo hay, va hacia delante (`dx` > `cx`); un pase sin `dx` no cuenta como hacia delante. No es un umbral nuevo, pero sale de 10 jugadas y el margen es corto (+1,8 m en la 192, que es buena): se vigila en los próximos partidos.
+
+**Regla 3. Un tiro sin desenlace no es un tiro** (jugada 174, y la 213, que Luis miró aparte). Los dos tiros del partido sin desenlace (ni `goal`, ni `saved`, ni `wide`) eran intentos que no llegan al balón: en la 174, una disputa de cabeza tras la que el balón cae al portero; en la 213, un centro que el jugador trata de rematar sin llegar, y el balón sale hacia arriba y cae. No cuentan como tiros: no son de posesión, no deciden la jugada (si la jugada no tiene tiros ni faltas, la decide el último evento de su equipo que no sea uno de estos intentos), no suman en `shots`, no salen en `veo_game.shots` ni en los ataques con tiro, ni en la franja de posesión. El evento sigue siendo `shot` en `veo_games_events`, porque es lo que da Veo, y el resumen de eventos del cuaderno lo cuenta así. *Límite:* un tiro bloqueado que sigue en juego o que sale a córner tampoco tiene desenlace y dejaría de contar; en este partido no hay ninguno. Se vigila en los próximos partidos.
+
+**Visto al corregir, sin cambio de reglas.** En la 174, el portero recoge el balón tras el intento, pero Veo apunta esa recogida (`pickup`) con `success` vacío, que no es de posesión (6.2), así que la jugada del Laredo sigue a través del portero hasta su pase perdido de 14 s después, que es el que ahora la decide. En el partido hay 9 recogidas con `success` vacío, 5 de ellas de porteros. Luis no marcó el final de la 174; queda para decidir si una recogida del portero con `success` vacío debe ser de posesión.
+
+**Sin cambio de reglas.** En la 22-23 y la 193, el evento que decide la jugada es un despeje, y Veo no tiene despejes: los da como pases fallados largos (25 y 32 m). Deducirlos sería un tipo de evento nuevo en `veo.py`, otro diseño. Queda como límite conocido (decisión de Luis).
+
+**Cifras del partido revisado**, fijadas en `tests/test_football_veo_sample.py` tras las tres reglas: 219 jugadas (109 del Laredo y 110 del Bezana, antes 222); 7 contraataques (6 y 1), los 7 que Luis dio por buenos, 2 de ellos con tiro; 16 jugadas con tiro y 16 tiros (antes 18); 59,7 % de posesión del Laredo, como antes; 51 pérdidas del Laredo y 53 del Bezana, cada una con su recuperación del otro; 59 jugadas decididas por un duelo, como antes. La regla 1 se aplica a los saques de banda de los segundos 1633,07 y 2161,5 del vídeo (Laredo) y 6623,7 (Bezana).
+
 ## 7. Decisiones
 
 **De Luis (2026-12-02)**
@@ -296,6 +319,11 @@ No hace falta nada más: no hay tablas ni columnas nuevas y no se recarga ningú
 - Tipo de ataque: balón parado y también contraataque o ataque posicional.
 - Las jugadas se calculan al cargar el partido, sin tabla.
 - Pérdidas y recuperaciones salen de las jugadas, y no del `outcome` de los eventos, también en los puntos que el cuaderno ya dibuja.
+
+**De Luis (2026-12-03), tras la revisión con el vídeo (6.10)**
+
+- Las reglas 1 (saque de banda apuntado después de su pase), 2 (el contraataque empieza hacia delante) y 3 (un tiro sin desenlace no es un tiro).
+- Los despejes que Veo da como pases quedan como límite conocido.
 
 **Mías, para que las revises al leer**
 

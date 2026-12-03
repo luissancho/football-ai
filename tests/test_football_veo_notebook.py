@@ -112,13 +112,14 @@ def test_notebook_does_not_use_the_modules_that_no_longer_exist():
 
 
 def test_shots_cell_uses_one_fixed_colour_per_outcome():
-    """La celda de tiros fija un color por desenlace, igual para los dos equipos, y no ordena los desenlaces."""
+    """La celda de tiros fija un color por desenlace, igual para los dos equipos, sin el de «sin resultado» porque un tiro sin desenlace no es un tiro, y no ordena los desenlaces."""
     cells = [''.join(cell['source']) for cell in read_cells() if cell['cell_type'] == 'code']
     shots_cell = [text for text in cells if 'outcome_color' in text]
     assert len(shots_cell) == 1
     text = shots_cell[0]
-    for outcome, color in [('goal', 'green'), ('saved', 'orange'), ('wide', 'red'), ('-', 'grey')]:
+    for outcome, color in [('goal', 'green'), ('saved', 'orange'), ('wide', 'red')]:
         assert "'{}': '{}'".format(outcome, color) in text
+    assert "'-'" not in text and 'sin resultado' not in text
     assert 'sorted(' not in text
     assert 'verde: gol' in text
 

@@ -104,3 +104,26 @@ def test_the_real_match_has_no_phantom_restart_plays(plays):
     restarted = table[table.end.isin(veo.RESTARTS) & (following == table.team_id)]
     phantom = restarted[restarted.duration < veo.GROUP_TOLERANCE_MS / 1000]
     assert phantom.empty, phantom[['play_id', 'team', 'end', 'tsec_start', 'tsec_end']].to_string()
+
+
+def test_the_real_match_plays_match_the_review_with_the_video(plays):
+    """Tras la revisión con el vídeo (6.10 del diseño): 219 jugadas, 7 contraataques (los que Luis dio por buenos), 16 con tiro, los tres saques de banda apuntados tarde y el 59,7 % de posesión del Laredo."""
+    table, played = plays
+    laredo, bezana = GAME['team_id'], GAME['team_rival_id']
+    assert table.team_id.value_counts().to_dict() == {laredo: 109, bezana: 110}
+    assert table.groupby(['team_id', 'play_type']).size().to_dict() == {
+        (laredo, 'corner'): 4, (laredo, 'counter'): 6, (laredo, 'free_kick'): 5, (laredo, 'penalty'): 1,
+        (laredo, 'positional'): 76, (laredo, 'throwin'): 17,
+        (bezana, 'corner'): 1, (bezana, 'counter'): 1, (bezana, 'free_kick'): 3, (bezana, 'positional'): 102,
+        (bezana, 'throwin'): 3,
+    }
+    counters = table[table.play_type == 'counter']
+    assert counters.tsec_start.tolist() == pytest.approx([1214.0, 2405.633, 3245.333, 4704.0, 6406.167, 6732.267,
+                                                         6781.767], abs=0.01)
+    assert int((table.shots > 0).sum()) == int(table.shots.sum()) == 16
+    assert int((counters.shots > 0).sum()) == 2
+    late = table[table.tsec_start.round(2).isin([1633.07, 2161.5, 6623.7])]
+    assert late.restart.tolist() == ['throw_in'] * 3 and late.team_id.tolist() == [laredo, laredo, bezana]
+    assert veo_game.possession(table)[laredo] == pytest.approx(0.5968, abs=0.0001)
+    assert len(veo_game.losses(played, table, laredo)) == len(veo_game.recoveries(played, table, bezana)) == 51
+    assert len(veo_game.losses(played, table, bezana)) == len(veo_game.recoveries(played, table, laredo)) == 53

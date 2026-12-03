@@ -6,7 +6,7 @@ import pandas as pd
 
 from ..models import football as models
 from .utils import get_team_game
-from .veo_plays import EVENT_PLAY_COLUMNS, HALF_LINE, PLAY_COLUMNS, VeoPlaysError, build_plays
+from .veo_plays import EVENT_PLAY_COLUMNS, HALF_LINE, PLAY_COLUMNS, VeoPlaysError, build_plays, is_shot
 
 PLAYER_COLUMNS = ['player', 'player_id', 'started', 'minutes']
 
@@ -701,7 +701,7 @@ def recoveries(events: pd.DataFrame, plays: pd.DataFrame, team_id: int) -> pd.Da
 
 def shots(events: pd.DataFrame, team_id: int) -> pd.DataFrame:
     """
-    Shots of a team, whatever their outcome.
+    Shots of a team: its events of type `shot` with an outcome (`veo_plays.is_shot`); one without is not a shot.
 
     Parameters
     ----------
@@ -713,10 +713,10 @@ def shots(events: pd.DataFrame, team_id: int) -> pd.DataFrame:
     Returns
     -------
     pd.DataFrame
-        The rows with `event_type` = `shot`.
+        The rows with `event_type` = `shot` and `outcome` `goal`, `saved` or `wide`.
     """
     rows = _team_events(events, team_id)
-    return rows[rows['event_type'] == 'shot']
+    return rows[is_shot(rows)]
 
 
 def flip(frame: pd.DataFrame) -> pd.DataFrame:
@@ -1061,14 +1061,15 @@ def possession_strip(plays: pd.DataFrame, events: pd.DataFrame, split: int, team
     -------
     tuple[pd.DataFrame, pd.DataFrame]
         `(values, annot)`, indexed by the minutes from the first to the last with an event in the half. The columns
-        are `team_id`, `rival_id`, `goal`, `saved`, `wide` and `-`. In each window the plays count with their seconds
+        are `team_id`, `rival_id`, `goal`, `saved` and `wide`. In each window the plays count with their seconds
         clipped to it; the team with more time puts its share of the two there, in every minute of the window,
-        positive for `team_id` and negative for `rival_id` (a tie goes to `team_id`). Each shot puts its shirt number
-        in the column of its outcome (`-` when it has none or another one), in its minute, positive for `team_id`
+        positive for `team_id` and negative for `rival_id` (a tie goes to `team_id`). Each shot (`veo_plays.is_shot`;
+        one without outcome is not a shot) puts its shirt number in the column of its outcome, in its minute, positive
+        for `team_id`
         and negative for any other team; a shot without a number adds nothing, and of two shots of the same column
-        and minute the later wins. `annot` is the absolute value as text in the four shot columns and `''` elsewhere.
+        and minute the later wins. `annot` is the absolute value as text in the three shot columns and `''` elsewhere.
     """
-    columns = [team_id, rival_id, 'goal', 'saved', 'wide', '-']
+    columns = [team_id, rival_id, 'goal', 'saved', 'wide']
     rows = events[_as_key(events['split']) == split]
     minutes = pd.to_numeric(rows['minute'], errors='coerce').dropna().astype(int)
     if minutes.empty:
@@ -1095,11 +1096,11 @@ def possession_strip(plays: pd.DataFrame, events: pd.DataFrame, split: int, team
         else:
             values.loc[stripe, rival_id] = -theirs / (mine + theirs)
 
-    for _, shot in rows[rows['event_type'] == 'shot'].iterrows():
+    for _, shot in rows[is_shot(rows)].iterrows():
         shirt = pd.to_numeric(shot['num'], errors='coerce')
         if pd.isna(shirt) or pd.isna(shot['minute']):
             continue
-        outcome = shot['outcome'] if shot['outcome'] in ('goal', 'saved', 'wide') else '-'
+        outcome = shot['outcome']
         sign = 1 if _as_key(pd.Series([shot['team_id']])).iloc[0] == team_id else -1
         values.loc[int(shot['minute']), outcome] = sign * int(shirt)
         annot.loc[int(shot['minute']), outcome] = str(int(shirt))
