@@ -28,8 +28,8 @@ PLAY_INTEGER_COLUMNS = ['play_id', 'team_id', 'split', 'minute', 'second_start',
                         'event_end', 'event_id', 'events', 'passes', 'shots']
 PLAY_FLOAT_COLUMNS = ['tsec_start', 'tsec_end', 'duration', 'start_cx', 'third_seconds']
 ACTION_REQUIRED_COLUMNS = ['action_id', 'event_id', 'split', 'action', 'team_id', 'team', 'second', 'tsec', 'cx']
-EVENT_REQUIRED_COLUMNS = ['action_id', 'event_id', 'team_id', 'event_type', 'event', 'success', 'outcome', 'cx', 'dx',
-                          'tsec', 'tsec_end']
+EVENT_REQUIRED_COLUMNS = ['action_id', 'event_id', 'team_id', 'event_type', 'event', 'success', 'outcome', 'position',
+                          'cx', 'dx', 'tsec', 'tsec_end']
 EVENT_NUMERIC_COLUMNS = ['action_id', 'event_id', 'team_id', 'cx', 'dx', 'tsec', 'tsec_end']
 POSSESSION_ON_SUCCESS = ['pass', 'interception', 'pickup']
 CUTTING_STOPPAGES = ['out_of_play', 'goal']
@@ -65,23 +65,29 @@ def is_possession(events: pd.DataFrame) -> pd.Series:
     """Tell which events show that their team has got the ball.
 
     An event is of possession if it is a shot (``is_shot``, whatever its ``success``); a pass, an interception or a
-    pickup with ``success`` 1; a dribble (``event`` ``dribble``) with ``success`` 1; or any event with ``outcome``
-    ``recovery`` (a won tackle among them). An empty ``success`` never counts as 1.
+    pickup with ``success`` 1; a pickup of a keeper (``position`` ``gk``) unless its ``success`` is 0, because Veo
+    often leaves it empty when the ball falls to the keeper (section 6.10 of the design); a dribble (``event``
+    ``dribble``) with ``success`` 1; or any event with ``outcome`` ``recovery`` (a won tackle among them). Otherwise
+    an empty ``success`` never counts as 1.
 
     Parameters
     ----------
     events : pd.DataFrame
-        Events with ``event_type``, ``event``, ``success`` and ``outcome``; ``success`` may be ``Int64`` or float.
+        Events with ``event_type``, ``event``, ``success``, ``outcome`` and ``position``; ``success`` may be
+        ``Int64`` or float.
 
     Returns
     -------
     pd.Series
         Boolean, with the index of ``events``.
     """
-    success = pd.to_numeric(events['success'], errors='coerce').astype('float64') == 1
+    numeric = pd.to_numeric(events['success'], errors='coerce').astype('float64')
+    success = numeric == 1
     kind = events['event_type']
+    keeper = kind.isin(['pickup']) & events['position'].isin(['gk']) & (numeric != 0)
     possession = (is_shot(events)
                   | (kind.isin(POSSESSION_ON_SUCCESS) & success)
+                  | keeper
                   | (events['event'].isin(['dribble']) & success)
                   | events['outcome'].isin(['recovery']))
     return possession.astype(bool)

@@ -305,6 +305,23 @@ def test_each_possession_event_opens_the_play_of_its_team(rival_event):
     assert events['play_id'].tolist() == [1, 2]
 
 
+@pytest.mark.parametrize('position, success, opens', [
+    ('gk', None, True),
+    ('gk', 1, True),
+    ('gk', 0, False),
+    ('fp', None, False),
+])
+def test_a_pickup_of_the_keeper_is_possession_even_with_empty_success(position, success, opens):
+    """Una recogida del portero es de posesión aunque su success venga vacío, salvo con success 0; la de un jugador de campo con success vacío no lo es."""
+    plays, events = plays_of(
+        {'event_type': 'pass', 'success': 1, 'tsec': 10},
+        {'action': 'possession', 'team_id': 2, 'num': 1, 'position': position, 'tsec': 12, 'event_type': 'pickup',
+         'success': success},
+    )
+    assert plays['team_id'].tolist() == ([1, 2] if opens else [1])
+    assert events['play_id'].tolist() == ([1, 2] if opens else [1, 1])
+
+
 @pytest.mark.parametrize('outcome', [None, ''])
 def test_a_shot_without_outcome_is_no_shot(outcome):
     """Un tiro sin desenlace (ni gol, ni parada, ni fuera) no es de posesión, no decide la jugada y no cuenta en shots."""
